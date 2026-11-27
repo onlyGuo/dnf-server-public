@@ -14,7 +14,21 @@ public enum TaskType {
     huntEnemy("[hunt enemy]", "击杀任务", true),
     clearMap("[clear map]", "过图任务", true),
     amplifyItem("[amplify item]", "强化任务", true),
-    hunt("[hunt monster]", "击杀任务", true);
+    hunt("[hunt monster]", "击杀任务", true),
+    disjointItem("[disjoint item]", "分解装备任务", true),
+    seekAndMeetNpc("[seek n meet npc]", "收集寻人任务", false),
+    mobile("[mobile]", "手机联动任务", true),
+    clearQuest("[clear quest]", "前置任务完成", true),
+    useItem("[use item]", "使用道具任务", true),
+    getScore("[get score]", "评分统计任务", true),
+    getItem("[get item]", "获取物品任务", true),
+    equippedItem("[equipped item]", "穿戴装备任务", true),
+    uiClick("[ui click]", "界面操作任务", true),
+    checkTime("[check time]", "在线时长任务", true),
+    assaultCount("[assault count]", "突袭计数任务", true),
+    sendChatting("[send chatting]", "聊天发送任务", true),
+    useFortuneCoin("[use fortune coin]", "幸运硬币任务", true),
+    other("[other]", "其他任务", true);
 
 
     /**
@@ -43,12 +57,14 @@ public enum TaskType {
 
 
     public static TaskType forType(String type){
-        for (TaskType t : TaskType.values()){
-            if (t.type.equals(type)){
-                return t;
+        if (type != null) {
+            for (TaskType t : TaskType.values()){
+                if (t.type.equals(type)){
+                    return t;
+                }
             }
         }
-        throw new RuntimeException("no t found TypeTag");
+        return other;
     }
 
     public String getType() {

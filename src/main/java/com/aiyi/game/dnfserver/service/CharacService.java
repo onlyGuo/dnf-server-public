@@ -5,6 +5,7 @@ import com.aiyi.game.dnfserver.entity.CharacInfo;
 import com.aiyi.game.dnfserver.entity.TaskVO;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 角色相关业务
@@ -55,4 +56,20 @@ public interface CharacService {
      * @return
      */
     List<TaskVO> listNoOverTasks(Long characId);
+
+    /**
+     * 修改角色等级并同步更新经验值
+     * @param characId 角色ID
+     * @param lev 目标等级
+     * @return 更新结果与通知状态
+     */
+    Map<String, Object> updateLevel(Long characId, int lev);
+
+    /**
+     * 修改角色决斗等级并同步更新决斗胜点
+     * @param characId 角色ID
+     * @param pvpGrade 目标决斗等级
+     * @return 更新结果与通知状态
+     */
+    Map<String, Object> updatePvpGrade(Long characId, int pvpGrade);
 }

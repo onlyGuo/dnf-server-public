@@ -28,8 +28,8 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Set Timezone ENV
-ENV TZ=Asia/Shanghai
+# Set Timezone & UTF-8 Locale ENV
+ENV TZ=Asia/Shanghai LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 WORKDIR /app
 

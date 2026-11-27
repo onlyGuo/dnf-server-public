@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {onMounted, ref, reactive} from "vue";
+import {computed, onMounted, onUnmounted, ref, reactive} from "vue";
 import {Message, Modal} from "@arco-design/web-vue";
 import Request from "../../../api/Request";
 import ItemPicker from "../../../components/ItemPicker.vue";
@@ -31,6 +31,92 @@ const editOption = ref({
 	open: false,
 	form: {} as Record<string, any>
 });
+
+const defaultPvpGradeName = (grade: number) => {
+	if (grade >= 0 && grade <= 9) return `${10 - grade}级`;
+	if (grade >= 10 && grade <= 19) return `${grade - 9}段`;
+	if (grade >= 20 && grade <= 29) return `至尊${grade - 19}`;
+	if (grade === 30) return "斗神";
+	return `等级 ${grade}`;
+};
+
+const defaultPvpGrades = Array.from({length: 31}, (_, grade) => ({
+	grade,
+	name: defaultPvpGradeName(grade),
+	pvpPoint: undefined as number | undefined
+}));
+
+const progression = ref<{
+	maxLevel: number;
+	levels: Array<{ lev: number; exp: number }>;
+	maxPvpGrade: number;
+	pvpGrades: Array<{ grade: number; name: string; pvpPoint?: number }>;
+}>({
+	maxLevel: 100,
+	levels: [],
+	maxPvpGrade: 30,
+	pvpGrades: defaultPvpGrades
+});
+
+const levelOption = ref({
+	open: false,
+	loading: false,
+	characNo: 0,
+	characName: "",
+	currentLev: 1,
+	lev: 1
+});
+
+const pvpOption = ref({
+	open: false,
+	loading: false,
+	characNo: 0,
+	characName: "",
+	currentGrade: 0,
+	pvpGrade: 0
+});
+
+interface BuffCatalogItem {
+	itemId: number;
+	name: string;
+	category: string;
+	effect: string;
+	defaultDurationSeconds: number;
+}
+
+const buffCatalog = ref<BuffCatalogItem[]>([]);
+const buffOption = ref({
+	open: false,
+	loading: false,
+	loadingList: false,
+	characNo: 0,
+	characName: "",
+	keyword: "",
+	category: "全部",
+	globalDurationSeconds: 1800,
+	selectedIds: [] as number[],
+	durations: {} as Record<number, number>
+});
+
+const autoCleanOption = ref({
+	open: false,
+	starting: false,
+	stopping: false,
+	characNo: 0,
+	characName: "",
+	jobId: "",
+	status: "IDLE", // IDLE | RUNNING | COMPLETED | CANCELLED | FAILED
+	phase: "",
+	round: 0,
+	totalCleared: 0,
+	remainingEstimate: 0,
+	deliveredItemKinds: 0,
+	deliveredGold: 0,
+	errorMessage: "",
+	currentQuests: [] as Array<{ id: number; name: string; grade: string; type: string }>,
+	logs: [] as string[]
+});
+let autoCleanTimer: number | null = null;
 
 const sendMailOption = ref({
 	open: false,
@@ -151,6 +237,33 @@ const getGrowTypeName = (job: number | string | undefined, growType: number | st
 	return subs?.[key] ?? `_:${growType ?? "-"}`;
 };
 
+const formatPvpGrade = (grade: number | undefined | null) => {
+	const g = Number(grade ?? 0);
+	const matched = progression.value.pvpGrades.find((item) => item.grade === g);
+	return matched ? `${matched.name} (${g})` : `${defaultPvpGradeName(g)} (${g})`;
+};
+
+const previewExp = computed(() => {
+	const found = progression.value.levels.find((item) => item.lev === levelOption.value.lev);
+	return found ? found.exp : undefined;
+});
+
+const previewPvpPoint = computed(() => {
+	const found = progression.value.pvpGrades.find((item) => item.grade === pvpOption.value.pvpGrade);
+	return found?.pvpPoint;
+});
+
+const loadProgression = async () => {
+	try {
+		const res = await Request.get<any>("api/v1/charac/progression");
+		if (res.data) {
+			progression.value = res.data;
+		}
+	} catch {
+		// Fall back to default rank labels; server still computes authoritative values on save.
+	}
+};
+
 const search = (resetPage = false) => {
 	if (resetPage) {
 		searchForm.pageNum = 1;
@@ -267,7 +380,7 @@ const submitSendMail = async () => {
 const overTasks = (characNo: number) => {
 	Modal.confirm({
 		title: "提示",
-		content: "将已接任务推进到可交付状态，收集类任务通过邮件补发材料。在线角色会实时更新任务进度。确定继续吗？",
+		content: "将已接任务推进到可交付状态；角色在线时直接下发收集类物品/金币并实时更新，离线时通过邮件补发。确定继续吗？",
 		okText: "确定",
 		cancelText: "取消",
 		onOk: async () => {
@@ -281,11 +394,289 @@ const overTasks = (characNo: number) => {
 	});
 };
 
+const filteredBuffCatalog = computed(() => {
+	const kw = buffOption.value.keyword.trim().toLowerCase();
+	const cat = buffOption.value.category;
+	return buffCatalog.value.filter(item => {
+		if (cat !== "全部" && item.category !== cat) return false;
+		if (!kw) return true;
+		return item.name.toLowerCase().includes(kw)
+			|| item.effect.toLowerCase().includes(kw)
+			|| String(item.itemId).includes(kw);
+	});
+});
+
+const loadBuffCatalog = async () => {
+	if (buffCatalog.value.length > 0) return;
+	buffOption.value.loadingList = true;
+	try {
+		const res = await Request.get<BuffCatalogItem[]>("api/v1/charac/buffs");
+		buffCatalog.value = res.data || [];
+	} catch (e: any) {
+		Message.error(e?.message || "加载 Buff 列表失败");
+	} finally {
+		buffOption.value.loadingList = false;
+	}
+};
+
+const openBuffModal = async (record: any) => {
+	buffOption.value.open = true;
+	buffOption.value.characNo = record?.characNo ?? 0;
+	buffOption.value.characName = record?.characName ?? "";
+	buffOption.value.selectedIds = [];
+	buffOption.value.keyword = "";
+	buffOption.value.category = "全部";
+	await loadBuffCatalog();
+	const nextDurations: Record<number, number> = {};
+	for (const item of buffCatalog.value) {
+		nextDurations[item.itemId] = buffOption.value.durations[item.itemId] || buffOption.value.globalDurationSeconds || item.defaultDurationSeconds || 1800;
+	}
+	buffOption.value.durations = nextDurations;
+};
+
+const toggleBuffSelection = (itemId: number, checked: boolean) => {
+	const ids = buffOption.value.selectedIds;
+	if (checked) {
+		if (!ids.includes(itemId)) {
+			if (ids.length >= 50) {
+				Message.warning("单次最多选择 50 个 Buff");
+				return;
+			}
+			buffOption.value.selectedIds = [...ids, itemId];
+			if (!buffOption.value.durations[itemId]) {
+				buffOption.value.durations[itemId] = buffOption.value.globalDurationSeconds || 1800;
+			}
+		}
+	} else {
+		buffOption.value.selectedIds = ids.filter(id => id !== itemId);
+	}
+};
+
+const applyGlobalBuffDuration = (seconds: number) => {
+	buffOption.value.globalDurationSeconds = seconds;
+	for (const id of buffOption.value.selectedIds) {
+		buffOption.value.durations[id] = seconds;
+	}
+};
+
+const submitBuffs = async () => {
+	if (!buffOption.value.characNo) return;
+	if (buffOption.value.selectedIds.length === 0) {
+		Message.warning("请至少选择一个 Buff");
+		return;
+	}
+	buffOption.value.loading = true;
+	try {
+		const buffs = buffOption.value.selectedIds.map(itemId => ({
+			itemId,
+			durationSeconds: Math.max(1, Number(buffOption.value.durations[itemId] || buffOption.value.globalDurationSeconds || 1800))
+		}));
+		const res = await Request.post<{ appliedCount: number }>(
+			`api/v1/charac/${buffOption.value.characNo}/buffs`,
+			{ buffs },
+			{ timeout: 20000 }
+		);
+		Message.success(`已为在线角色附加 ${res.data?.appliedCount ?? buffs.length} 个 Buff 并同步至游戏端`);
+		buffOption.value.open = false;
+	} catch (e: any) {
+		Message.error(e?.message || "附加 Buff 失败");
+	} finally {
+		buffOption.value.loading = false;
+	}
+};
+
+const stopAutoCleanPolling = () => {
+	if (autoCleanTimer !== null) {
+		window.clearInterval(autoCleanTimer);
+		autoCleanTimer = null;
+	}
+};
+
+const applyAutoCleanStatus = (data: any) => {
+	if (!data) return;
+	autoCleanOption.value.jobId = data.jobId || autoCleanOption.value.jobId;
+	autoCleanOption.value.status = data.status || "IDLE";
+	autoCleanOption.value.phase = data.phase || "";
+	autoCleanOption.value.round = Number(data.round || 0);
+	autoCleanOption.value.totalCleared = Number(data.totalCleared || 0);
+	autoCleanOption.value.remainingEstimate = Number(data.remainingEstimate || 0);
+	autoCleanOption.value.deliveredItemKinds = Number(data.deliveredItemKinds || 0);
+	autoCleanOption.value.deliveredGold = Number(data.deliveredGold || 0);
+	autoCleanOption.value.errorMessage = data.errorMessage || "";
+	autoCleanOption.value.currentQuests = Array.isArray(data.currentQuests) ? data.currentQuests : [];
+	autoCleanOption.value.logs = Array.isArray(data.logs) ? data.logs : [];
+	if (data.status !== "RUNNING") {
+		stopAutoCleanPolling();
+		autoCleanOption.value.stopping = false;
+	}
+};
+
+const pollAutoCleanStatus = async () => {
+	const { characNo, jobId } = autoCleanOption.value;
+	if (!characNo || !jobId) return;
+	try {
+		const res = await Request.get(`api/v1/charac/${characNo}/quests/auto-clean/${jobId}`, { timeout: 10000 });
+		applyAutoCleanStatus(res.data);
+	} catch {
+		// keep polling on transient timeout
+	}
+};
+
+const openAutoCleanModal = (record: any) => {
+	stopAutoCleanPolling();
+	autoCleanOption.value = {
+		open: true,
+		starting: false,
+		stopping: false,
+		characNo: record?.characNo ?? 0,
+		characName: record?.characName ?? "",
+		jobId: "",
+		status: "IDLE",
+		phase: "",
+		round: 0,
+		totalCleared: 0,
+		remainingEstimate: 0,
+		deliveredItemKinds: 0,
+		deliveredGold: 0,
+		errorMessage: "",
+		currentQuests: [],
+		logs: []
+	};
+};
+
+const startAutoCleanJob = async () => {
+	const characNo = autoCleanOption.value.characNo;
+	if (!characNo) return;
+	autoCleanOption.value.starting = true;
+	autoCleanOption.value.errorMessage = "";
+	try {
+		const res = await Request.post(`api/v1/charac/${characNo}/quests/auto-clean/start`, null, { timeout: 20000 });
+		applyAutoCleanStatus(res.data);
+		if (res.data?.status === "RUNNING") {
+			stopAutoCleanPolling();
+			autoCleanTimer = window.setInterval(pollAutoCleanStatus, 600);
+		}
+	} catch (e: any) {
+		autoCleanOption.value.status = "FAILED";
+		autoCleanOption.value.errorMessage = e?.message || "启动自动清理失败";
+		Message.error(autoCleanOption.value.errorMessage);
+	} finally {
+		autoCleanOption.value.starting = false;
+	}
+};
+
+const cancelAutoCleanJob = async () => {
+	const { characNo, jobId } = autoCleanOption.value;
+	if (!characNo || !jobId) return;
+	autoCleanOption.value.stopping = true;
+	try {
+		const res = await Request.post(`api/v1/charac/${characNo}/quests/auto-clean/${jobId}/cancel`, null, { timeout: 10000 });
+		applyAutoCleanStatus(res.data);
+	} catch (e: any) {
+		autoCleanOption.value.stopping = false;
+		Message.error(e?.message || "停止失败");
+	}
+};
+
+const closeAutoCleanModal = () => {
+	stopAutoCleanPolling();
+	autoCleanOption.value.open = false;
+};
+
+const formatAutoCleanPhase = (phase: string) => {
+	switch (phase) {
+		case "PREPARING": return "准备中";
+		case "SCANNING": return "扫描可接取的普通/主线任务";
+		case "ACCEPTING": return "接取任务中（最多 20 个/轮）";
+		case "DELIVERING": return "直接下发需求物品/金币";
+		case "COMPLETING": return "自动完成并交付任务";
+		case "DONE": return "全部完成";
+		case "CANCELLED": return "已停止";
+		case "FAILED": return "已中止";
+		default: return phase || "待启动";
+	}
+};
+
+const openLevelEdit = (record: any) => {
+	levelOption.value = {
+		open: true,
+		loading: false,
+		characNo: record?.characNo ?? 0,
+		characName: record?.characName ?? "",
+		currentLev: Number(record?.lev ?? 1),
+		lev: Number(record?.lev ?? 1)
+	};
+};
+
+const submitLevelEdit = async () => {
+	if (!levelOption.value.characNo) return;
+	levelOption.value.loading = true;
+	try {
+		const response = await Request.put<{ notification: string; lev: number; exp: number }>(
+			`api/v1/charac/${levelOption.value.characNo}/level`,
+			{lev: levelOption.value.lev},
+			{timeout: 20000}
+		);
+		if (response.data?.notification === "applied") {
+			Message.success(`已修改为 ${response.data.lev} 级（经验 ${response.data.exp}），已实时同步至游戏端，无需小退`);
+		} else {
+			Message.success(`已修改为 ${response.data?.lev ?? levelOption.value.lev} 级并同步经验值（角色离线，已写入数据库）`);
+		}
+		levelOption.value.open = false;
+		search(false);
+	} catch (e: any) {
+		Message.error(e?.message || "修改等级失败");
+	} finally {
+		levelOption.value.loading = false;
+	}
+};
+
+const openPvpEdit = (record: any) => {
+	const grade = Number(record?.pvpGrade ?? 0);
+	pvpOption.value = {
+		open: true,
+		loading: false,
+		characNo: record?.characNo ?? 0,
+		characName: record?.characName ?? "",
+		currentGrade: grade,
+		pvpGrade: grade
+	};
+};
+
+const submitPvpEdit = async () => {
+	if (!pvpOption.value.characNo) return;
+	pvpOption.value.loading = true;
+	try {
+		const response = await Request.put<{ notification: string; pvpGrade: number; pvpPoint: number }>(
+			`api/v1/charac/${pvpOption.value.characNo}/pvpGrade`,
+			{pvpGrade: pvpOption.value.pvpGrade},
+			{timeout: 20000}
+		);
+		const label = formatPvpGrade(response.data?.pvpGrade ?? pvpOption.value.pvpGrade);
+		if (response.data?.notification === "applied") {
+			Message.success(`已修改决斗等级为 ${label}，已实时同步至游戏端，无需小退`);
+		} else {
+			Message.success(`已修改决斗等级为 ${label}（角色离线，已写入数据库）`);
+		}
+		pvpOption.value.open = false;
+		search(false);
+	} catch (e: any) {
+		Message.error(e?.message || "修改决斗等级失败");
+	} finally {
+		pvpOption.value.loading = false;
+	}
+};
+
 onMounted(() => {
 	window.addEventListener("resize", () => {
 		windowHeight.value = window.innerHeight - 250;
 	});
+	loadProgression();
 	search();
+});
+
+onUnmounted(() => {
+	stopAutoCleanPolling();
 });
 </script>
 
@@ -300,10 +691,10 @@ onMounted(() => {
 					<a-input placeholder="角色名称" allow-clear v-model="searchForm.name" />
 				</a-form-item>
 				<a-form-item label="等级">
-					<a-input-number v-model="searchForm.minLev" :min="1" :max="86" placeholder="最低等级" style="width: 120px" />
+					<a-input-number v-model="searchForm.minLev" :min="1" :max="progression.maxLevel" placeholder="最低等级" style="width: 120px" />
 				</a-form-item>
 				<a-form-item label="~">
-					<a-input-number v-model="searchForm.maxLev" :min="1" :max="86" placeholder="最高等级" style="width: 120px" />
+					<a-input-number v-model="searchForm.maxLev" :min="1" :max="progression.maxLevel" placeholder="最高等级" style="width: 120px" />
 				</a-form-item>
 				<a-form-item label="职业">
 					<a-select placeholder="选择职业" style="width: 150px" allow-clear v-model="searchForm.job">
@@ -340,6 +731,11 @@ onMounted(() => {
 					</template>
 				</a-table-column>
 				<a-table-column title="等级" data-index="lev" />
+				<a-table-column title="决斗等级" data-index="pvpGrade">
+					<template #cell="{ record }">
+						{{ formatPvpGrade(record.pvpGrade) }}
+					</template>
+				</a-table-column>
 				<a-table-column title="转职类型" data-index="growType">
 					<template #cell="{ record }">
 						{{ getGrowTypeName(record.job, record.growType) }}
@@ -353,9 +749,13 @@ onMounted(() => {
 							</a-button>
 							<template #content>
 								<a-doption @click="openEdit(record)">编辑/详情</a-doption>
+								<a-doption @click="openLevelEdit(record)">修改等级</a-doption>
+								<a-doption @click="openPvpEdit(record)">修改决斗等级</a-doption>
+								<a-doption @click="openBuffModal(record)">附加 Buff</a-doption>
+								<a-doption @click="openAutoCleanModal(record)">自动清理任务</a-doption>
 								<a-doption @click="openInventory(record)">背包管理</a-doption>
-									<a-doption @click="openSendMail(record)">发送邮件</a-doption>
-								<a-doption @click="overTasks(record.characNo)">完成任务</a-doption>
+								<a-doption @click="openSendMail(record)">发送邮件</a-doption>
+								<a-doption @click="overTasks(record.characNo)">完成已接任务</a-doption>
 							</template>
 						</a-dropdown>
 					</template>
@@ -472,6 +872,63 @@ onMounted(() => {
 		</a-modal>
 
 		<a-modal
+			v-model:visible="levelOption.open"
+			:title="`修改角色等级: ${levelOption.characName}`"
+			:width="440"
+			:mask-closable="false"
+			:ok-loading="levelOption.loading"
+			@ok="submitLevelEdit"
+			@cancel="levelOption.open = false"
+		>
+			<a-form :model="levelOption" layout="vertical" size="small">
+				<a-form-item label="当前等级">
+					<a-input :model-value="`${levelOption.currentLev} 级`" disabled />
+				</a-form-item>
+				<a-form-item label="目标等级">
+					<a-input-number v-model="levelOption.lev" :min="1" :max="progression.maxLevel" :precision="0" style="width: 100%" />
+				</a-form-item>
+				<a-form-item label="对应经验值">
+					<a-input :model-value="previewExp !== undefined ? String(previewExp) : '提交时由服务端按当前 PVF 经验表计算'" disabled />
+				</a-form-item>
+			</a-form>
+			<div style="font-size: 12px; color: #666;">
+				修改等级时会自动同步更新对应经验值；若角色在线且已加载新版游戏端组件，将实时通知客户端更新，无需小退。
+			</div>
+		</a-modal>
+
+		<a-modal
+			v-model:visible="pvpOption.open"
+			:title="`修改决斗等级: ${pvpOption.characName}`"
+			:width="440"
+			:mask-closable="false"
+			:ok-loading="pvpOption.loading"
+			@ok="submitPvpEdit"
+			@cancel="pvpOption.open = false"
+		>
+			<a-form :model="pvpOption" layout="vertical" size="small">
+				<a-form-item label="当前决斗等级">
+					<a-input :model-value="formatPvpGrade(pvpOption.currentGrade)" disabled />
+				</a-form-item>
+				<a-form-item label="目标决斗等级">
+					<a-select v-model="pvpOption.pvpGrade" style="width: 100%">
+						<a-option
+							v-for="item in progression.pvpGrades"
+							:key="item.grade"
+							:value="item.grade"
+							:label="`${item.name} (${item.grade})`"
+						/>
+					</a-select>
+				</a-form-item>
+				<a-form-item label="同步决斗胜点">
+					<a-input :model-value="previewPvpPoint !== undefined ? String(previewPvpPoint) : '提交时由服务端按决斗表同步'" disabled />
+				</a-form-item>
+			</a-form>
+			<div style="font-size: 12px; color: #666;">
+				修改决斗等级时会同步写入匹配段位的决斗胜点；若角色在线且已加载新版游戏端组件，将实时推送更新，无需小退。
+			</div>
+		</a-modal>
+
+		<a-modal
 			v-model:visible="sendMailOption.open"
 			:title="`发送邮件到: ${sendMailOption.receiveCharacName}`"
 			:width="720"
@@ -541,6 +998,172 @@ onMounted(() => {
 				</a-row>
 			</a-form>
 		</a-modal>
+
+		<a-modal
+			v-model:visible="buffOption.open"
+			:title="`附加角色 Buff (在线): ${buffOption.characName}`"
+			:width="780"
+			:mask-closable="false"
+			:ok-loading="buffOption.loading"
+			ok-text="立即附加"
+			@ok="submitBuffs"
+			@cancel="buffOption.open = false"
+		>
+			<div class="buff-toolbar">
+				<a-input-search v-model="buffOption.keyword" placeholder="搜索 Buff 名称、效果或道具 ID" allow-clear style="width: 260px" />
+				<a-select v-model="buffOption.category" style="width: 130px">
+					<a-option value="全部" label="全部分类" />
+					<a-option value="战斗属性" label="战斗属性" />
+					<a-option value="经验加成" label="经验加成" />
+					<a-option value="功能增益" label="功能增益" />
+					<a-option value="综合增益" label="综合增益" />
+				</a-select>
+				<div class="buff-duration-preset">
+					<span>统一时长(秒):</span>
+					<a-input-number
+						:model-value="buffOption.globalDurationSeconds"
+						@change="(val: any) => applyGlobalBuffDuration(Number(val || 60))"
+						:min="1"
+						:max="2592000"
+						:precision="0"
+						size="small"
+						style="width: 110px"
+					/>
+					<a-button size="mini" @click="applyGlobalBuffDuration(300)">5分</a-button>
+					<a-button size="mini" @click="applyGlobalBuffDuration(1800)">30分</a-button>
+					<a-button size="mini" @click="applyGlobalBuffDuration(3600)">1小时</a-button>
+					<a-button size="mini" @click="applyGlobalBuffDuration(86400)">24小时</a-button>
+				</div>
+			</div>
+			<a-spin :loading="buffOption.loadingList" style="width: 100%">
+				<div class="buff-list">
+					<div
+						v-for="item in filteredBuffCatalog"
+						:key="item.itemId"
+						class="buff-item"
+						:class="{ selected: buffOption.selectedIds.includes(item.itemId) }"
+						@click="toggleBuffSelection(item.itemId, !buffOption.selectedIds.includes(item.itemId))"
+					>
+						<div class="buff-item-main">
+							<a-checkbox
+								:model-value="buffOption.selectedIds.includes(item.itemId)"
+								@click.stop
+								@change="(val: any) => toggleBuffSelection(item.itemId, !!val)"
+							/>
+							<div class="buff-item-text">
+								<div class="buff-item-title">
+									<span class="buff-name">{{ item.name }}</span>
+									<a-tag size="small" color="arcoblue">{{ item.category }}</a-tag>
+									<span class="buff-id">#{{ item.itemId }}</span>
+								</div>
+								<div class="buff-effect">{{ item.effect }}</div>
+							</div>
+						</div>
+						<div class="buff-item-duration" @click.stop>
+							<span>时长(秒)</span>
+							<a-input-number
+								v-model="buffOption.durations[item.itemId]"
+								:min="1"
+								:max="2592000"
+								:precision="0"
+								size="small"
+								style="width: 105px"
+							/>
+						</div>
+					</div>
+					<a-empty v-if="filteredBuffCatalog.length === 0" description="未找到匹配的 Buff" />
+				</div>
+			</a-spin>
+			<div style="margin-top: 10px; font-size: 12px; color: #666;">
+				已选择 <b>{{ buffOption.selectedIds.length }}</b> 个 Buff（要求角色当前在线，生效后立即推送到客户端 Buff 栏）。
+			</div>
+		</a-modal>
+
+		<a-modal
+			v-model:visible="autoCleanOption.open"
+			:title="`自动清理任务 (普通 + 主线): ${autoCleanOption.characName}`"
+			:width="760"
+			:mask-closable="false"
+			@cancel="closeAutoCleanModal"
+		>
+			<div class="autoclean-banner">
+				<div>仅清理 <b>普通任务</b> 和 <b>主线任务</b>（要求角色必须在线），每轮最多接取并处理 20 个任务；收集类任务直接下发所需物品/金币（不走邮件），循环直到全部清空。</div>
+			</div>
+			<div class="autoclean-stats">
+				<div class="stat-box">
+					<div class="stat-label">运行状态</div>
+					<div class="stat-val">{{ formatAutoCleanPhase(autoCleanOption.phase) }}</div>
+				</div>
+				<div class="stat-box">
+					<div class="stat-label">当前轮次</div>
+					<div class="stat-val">第 {{ autoCleanOption.round }} 轮</div>
+				</div>
+				<div class="stat-box">
+					<div class="stat-label">累计已清理</div>
+					<div class="stat-val">{{ autoCleanOption.totalCleared }} 个</div>
+				</div>
+				<div class="stat-box">
+					<div class="stat-label">本轮待清/剩余</div>
+					<div class="stat-val">{{ autoCleanOption.remainingEstimate }} 个</div>
+				</div>
+				<div class="stat-box">
+					<div class="stat-label">直接下发物品/金币</div>
+					<div class="stat-val">{{ autoCleanOption.deliveredItemKinds }} 项 / {{ autoCleanOption.deliveredGold }}</div>
+				</div>
+			</div>
+
+			<a-alert v-if="autoCleanOption.errorMessage" type="error" style="margin-bottom: 10px;">
+				{{ autoCleanOption.errorMessage }}
+			</a-alert>
+			<a-alert v-else-if="autoCleanOption.status === 'COMPLETED'" type="success" style="margin-bottom: 10px;">
+				全部可接取的普通任务与主线任务已清理完成，共清理 {{ autoCleanOption.totalCleared }} 个任务。
+			</a-alert>
+
+			<div class="autoclean-section-title">本轮正在处理的任务（{{ autoCleanOption.currentQuests.length }} / 20）</div>
+			<div class="autoclean-quests">
+				<a-tag
+					v-for="q in autoCleanOption.currentQuests"
+					:key="q.id"
+					:color="q.grade === '主线' ? 'orange' : 'blue'"
+					style="margin: 3px;"
+				>
+					[{{ q.grade }}] {{ q.name }} (#{{ q.id }})
+				</a-tag>
+				<span v-if="autoCleanOption.currentQuests.length === 0" style="color: #999; font-size: 12px;">
+					{{ autoCleanOption.status === 'RUNNING' ? '正在扫描下一批任务...' : '暂无进行中的任务' }}
+				</span>
+			</div>
+
+			<div class="autoclean-section-title">实时执行日志</div>
+			<div class="autoclean-logs">
+				<div v-for="(line, idx) in autoCleanOption.logs" :key="idx" class="autoclean-log-line">{{ line }}</div>
+				<div v-if="autoCleanOption.logs.length === 0" style="color: #999; font-size: 12px;">
+					点击下方“开始自动清理”启动任务。
+				</div>
+			</div>
+
+			<template #footer>
+				<a-space>
+					<a-button @click="closeAutoCleanModal">关闭窗口</a-button>
+					<a-button
+						v-if="autoCleanOption.status === 'RUNNING'"
+						status="danger"
+						:loading="autoCleanOption.stopping"
+						@click="cancelAutoCleanJob"
+					>
+						停止清理
+					</a-button>
+					<a-button
+						v-else
+						type="primary"
+						:loading="autoCleanOption.starting"
+						@click="startAutoCleanJob"
+					>
+						{{ autoCleanOption.status === 'IDLE' ? '开始自动清理' : '重新扫描并清理' }}
+					</a-button>
+				</a-space>
+			</template>
+		</a-modal>
 	</div>
 </template>
 
@@ -577,5 +1200,159 @@ onMounted(() => {
 .mail-tip {
 	color: #ef4444;
 	font-size: 12px;
+}
+
+.buff-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.buff-duration-preset {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+	color: #555;
+}
+
+.buff-list {
+	max-height: 380px;
+	overflow-y: auto;
+	border: 1px solid #e5e7eb;
+	border-radius: 6px;
+	padding: 6px;
+}
+
+.buff-item {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 10px;
+	border-radius: 6px;
+	cursor: pointer;
+	border: 1px solid transparent;
+}
+
+.buff-item:hover {
+	background: #f7f8fa;
+}
+
+.buff-item.selected {
+	background: #eef5ff;
+	border-color: #94bfff;
+}
+
+.buff-item-main {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	flex: 1;
+	min-width: 0;
+}
+
+.buff-item-title {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.buff-name {
+	font-weight: 600;
+	color: #1d2129;
+}
+
+.buff-id {
+	font-size: 12px;
+	color: #86909c;
+}
+
+.buff-effect {
+	font-size: 12px;
+	color: #4e5969;
+	margin-top: 2px;
+}
+
+.buff-item-duration {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+	color: #4e5969;
+	flex-shrink: 0;
+}
+
+.autoclean-banner {
+	font-size: 12px;
+	color: #4e5969;
+	background: #f7f8fa;
+	border-radius: 6px;
+	padding: 8px 12px;
+	margin-bottom: 10px;
+}
+
+.autoclean-stats {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.stat-box {
+	background: #f9fafb;
+	border: 1px solid #e5e7eb;
+	border-radius: 6px;
+	padding: 8px 10px;
+}
+
+.stat-label {
+	font-size: 11px;
+	color: #86909c;
+}
+
+.stat-val {
+	font-size: 13px;
+	font-weight: 600;
+	color: #1d2129;
+	margin-top: 2px;
+}
+
+.autoclean-section-title {
+	font-size: 12px;
+	font-weight: 600;
+	color: #1d2129;
+	margin: 8px 0 6px;
+}
+
+.autoclean-quests {
+	min-height: 52px;
+	max-height: 110px;
+	overflow-y: auto;
+	border: 1px solid #e5e7eb;
+	border-radius: 6px;
+	padding: 6px;
+	background: #fafafa;
+}
+
+.autoclean-logs {
+	height: 180px;
+	overflow-y: auto;
+	border: 1px solid #e5e7eb;
+	border-radius: 6px;
+	padding: 8px 10px;
+	background: #111827;
+	color: #e5e7eb;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.autoclean-log-line {
+	white-space: pre-wrap;
+	word-break: break-all;
 }
 </style>

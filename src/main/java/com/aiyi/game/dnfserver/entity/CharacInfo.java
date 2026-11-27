@@ -143,6 +143,12 @@ public class CharacInfo extends PO {
     @TempField
     private String accountname;
 
+    @TempField
+    private Integer pvpGrade;
+
+    @TempField
+    private Integer pvpPoint;
+
     public int getCharacNo() {
         return characNo;
     }
@@ -325,5 +331,21 @@ public class CharacInfo extends PO {
 
     public void setMoveSpeed(int moveSpeed) {
         this.moveSpeed = moveSpeed;
+    }
+
+    public Integer getPvpGrade() {
+        return pvpGrade;
+    }
+
+    public void setPvpGrade(Integer pvpGrade) {
+        this.pvpGrade = pvpGrade;
+    }
+
+    public Integer getPvpPoint() {
+        return pvpPoint;
+    }
+
+    public void setPvpPoint(Integer pvpPoint) {
+        this.pvpPoint = pvpPoint;
     }
 }

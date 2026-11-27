@@ -69,4 +69,4 @@ service nginx start
 # Start Java App
 echo "Starting Java Application..."
 # Pass system properties if needed, though ENV vars usually suffice for Spring Boot
-exec java -jar /app/app.jar
+exec java -Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8 -jar /app/app.jar

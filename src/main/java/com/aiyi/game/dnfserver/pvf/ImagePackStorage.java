@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -159,8 +160,11 @@ public class ImagePackStorage {
     /** Only our own transient directories are excluded from the ImagePacks2 index. */
     static boolean isInternalDirectory(Path relative) {
         if (relative.getNameCount() == 0) return false;
-        String first = relative.getName(0).toString();
-        return first.startsWith(STAGE_PREFIX) || first.startsWith(BACKUP_PREFIX);
+        return isInternalDirectoryName(relative.getName(0).toString());
+    }
+
+    static boolean isInternalDirectoryName(String name) {
+        return name != null && (name.startsWith(STAGE_PREFIX) || name.startsWith(BACKUP_PREFIX));
     }
 
     private Path imagePackRoot() throws IOException {
@@ -389,9 +393,8 @@ public class ImagePackStorage {
                 }
                 total += size;
                 List<String> relative = underFolder ? parts.subList(1, parts.size()) : parts;
-                if (isInternalDirectory(Paths.get(relative.get(0)))) throw new IOException("ZIP 包含系统保留的目录名称");
-                Path path = destination;
-                for (String part : relative) path = path.resolve(part);
+                if (isInternalDirectoryName(relative.get(0))) throw new IOException("ZIP 包含系统保留的目录名称");
+                Path path = resolveEntryPath(destination, relative);
                 packs.add(new PackEntry(entry, path));
             }
             if (packs.isEmpty()) throw new IOException("ZIP 中未找到 NPK 文件，请检查 ImagePacks2 目录结构");
@@ -421,16 +424,57 @@ public class ImagePackStorage {
         }
     }
 
-    private ZipFile openZip(Path archive) throws IOException {
-        try {
-            return new ZipFile(archive.toFile(), StandardCharsets.UTF_8);
-        } catch (IOException | IllegalArgumentException utf8Error) {
+    private static Path resolveEntryPath(Path destination, List<String> relative) throws IOException {
+        Path path = destination;
+        for (String part : relative) {
             try {
-                return new ZipFile(archive.toFile(), Charset.forName("GBK"));
-            } catch (IOException | IllegalArgumentException gbkError) {
-                throw new IOException("无法读取 ZIP 文件，请检查文件是否完整且未加密", gbkError);
+                path = path.resolve(part);
+            } catch (InvalidPathException e) {
+                throw new IOException("文件名包含当前系统不支持的字符：" + part + "（请确认系统或 JVM 已启用 UTF-8 编码）", e);
             }
         }
+        return path;
+    }
+
+    private ZipFile openZip(Path archive) throws IOException {
+        List<Charset> candidates = new ArrayList<>(3);
+        candidates.add(StandardCharsets.UTF_8);
+        for (String name : new String[]{"GBK", "x-windows-949"}) {
+            if (Charset.isSupported(name)) {
+                candidates.add(Charset.forName(name));
+            }
+        }
+        IOException lastError = null;
+        for (Charset charset : candidates) {
+            ZipFile zip = null;
+            try {
+                zip = new ZipFile(archive.toFile(), charset);
+                // ZipFile decodes CEN entry names lazily during enumeration, so probe all entries here
+                // to detect GBK/Windows-encoded archives before leaving openZip().
+                int count = 0;
+                Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    if (++count > maxEntries) {
+                        throw new IOException("ZIP 中的文件数量超过限制");
+                    }
+                    entries.nextElement().getName();
+                }
+                return zip;
+            } catch (IOException | IllegalArgumentException error) {
+                if (zip != null) {
+                    try {
+                        zip.close();
+                    } catch (IOException suppressed) {
+                        error.addSuppressed(suppressed);
+                    }
+                }
+                if ("ZIP 中的文件数量超过限制".equals(error.getMessage())) {
+                    throw (IOException) error;
+                }
+                lastError = (error instanceof IOException) ? (IOException) error : new IOException(error.getMessage(), error);
+            }
+        }
+        throw new IOException("无法读取 ZIP 文件，请检查文件是否完整且未加密", lastError);
     }
 
     private List<String> safeParts(String name) throws IOException {

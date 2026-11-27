@@ -44,13 +44,27 @@ public class ClientLauncherServiceImpl implements ClientLauncherService {
     @Resource
     private AccountVODao accountVODao;
 
+    private ClientLauncherConfig findSingletonConfig() {
+        ClientLauncherConfig cfg = configDao.get(1);
+        if (cfg != null) {
+            return cfg;
+        }
+        ResultPage<ClientLauncherConfig> existing = configDao.list(
+                Method.createDefault().orderBy(Sort.of(ClientLauncherConfig::getId, OrderBy.ASC)), 1, 1);
+        if (existing != null && existing.getList() != null && !existing.getList().isEmpty()) {
+            return existing.getList().get(0);
+        }
+        return null;
+    }
+
     @Override
     public ClientLauncherConfig getConfig() {
-        // 按约定只保留 1 行配置（id=1）
-        ClientLauncherConfig cfg = configDao.get(1);
+        // 按约定只保留 1 行配置（优先 id=1，兼容自增分配的非 1 主键）
+        ClientLauncherConfig cfg = findSingletonConfig();
         if (cfg == null) {
             cfg = new ClientLauncherConfig();
             cfg.setId(1);
+            cfg.setTitle("地下城与勇士");
             cfg.setVersion("1.0.0");
             cfg.setDownloadUrl("");
             cfg.setMd5("");
@@ -67,20 +81,35 @@ public class ClientLauncherServiceImpl implements ClientLauncherService {
         if (config == null) {
             throw new ValidationException("参数不能为空");
         }
-        if (config.getId() == 0) {
-            config.setId(1);
-        }
         if (!StringUtils.hasText(config.getVersion())) {
             throw new ValidationException("版本号不能为空");
         }
 
+        ClientLauncherConfig exists = findSingletonConfig();
+        if (exists != null) {
+            config.setId(exists.getId());
+        } else if (config.getId() == 0) {
+            config.setId(1);
+        }
+        if (config.getTitle() == null) {
+            config.setTitle(exists != null && exists.getTitle() != null ? exists.getTitle() : "地下城与勇士");
+        }
+        if (config.getDownloadUrl() == null) {
+            config.setDownloadUrl("");
+        }
+        if (config.getMd5() == null) {
+            config.setMd5("");
+        }
+        if (config.getRemark() == null) {
+            config.setRemark("");
+        }
         config.setUpdateTime(new Date());
-        ClientLauncherConfig exists = configDao.get(config.getId());
         if (exists == null) {
             configDao.add(config);
-        } else {
-            configDao.update(config);
+            ClientLauncherConfig inserted = configDao.get(config.getId());
+            return inserted != null ? inserted : findSingletonConfig();
         }
+        configDao.update(config);
         return configDao.get(config.getId());
     }
 
@@ -122,6 +151,9 @@ public class ClientLauncherServiceImpl implements ClientLauncherService {
             throw new ValidationException("下载地址不能为空");
         }
 
+        if (version.getDescription() == null) {
+            version.setDescription("");
+        }
         if (version.getEnabled() == null) {
             version.setEnabled(1);
         }

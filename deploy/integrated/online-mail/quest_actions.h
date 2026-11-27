@@ -12,11 +12,28 @@ static void (* volatile quest_packet_short)(void *, int) = (void (*)(void *, int
 static void (* volatile quest_packet_int)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080cb93c;
 static void (* volatile quest_packet_finalize)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080cb958;
 static void (* volatile quest_packet_send)(void *, void *) = (void (*)(void *, void *))(uintptr_t)0x086485ba;
+static int (* volatile quest_get_state)(void *) = (int (*)(void *))(uintptr_t)0x080da38c;
+static void *(* volatile quest_data_manager)(void) = (void *(*)(void))(uintptr_t)0x080cc19b;
+static void *(* volatile quest_find)(void *, int) = (void *(*)(void *, int))(uintptr_t)0x0835fdc6;
+static unsigned char (* volatile quest_is_cleared)(void *, unsigned int) = (unsigned char (*)(void *, unsigned int))(uintptr_t)0x0808bae0;
+static void (* volatile quest_select_param_init)(void *, void *) = (void (*)(void *, void *))(uintptr_t)0x083480b4;
+static unsigned char (* volatile quest_check_acceptable)(void *, void *, void *) = (unsigned char (*)(void *, void *, void *))(uintptr_t)0x086abe31;
+static void (* volatile quest_action_fn)(void *, int, int, int, int) = (void (*)(void *, int, int, int, int))(uintptr_t)0x0866da8a;
+static int (* volatile quest_finish_fn)(void *, int) = (int (*)(void *, int))(uintptr_t)0x086ac854;
+static void (* volatile quest_on_clear_fn)(void *, int, int) = (void (*)(void *, int, int))(uintptr_t)0x08664412;
+static void (* volatile quest_send_clear_list)(void *) = (void (*)(void *))(uintptr_t)0x0868b044;
+static void (* volatile quest_get_quest_info)(void *, void *) = (void (*)(void *, void *))(uintptr_t)0x086abba8;
 
 /* Layout established from UserQuest::set_trigger and get_quest. */
 #define QUEST_IDS_OFFSET 0x7538
 #define QUEST_TRIGGERS_OFFSET 0x7588
 #define QUEST_SLOTS 20
+#define QUEST_GRADE_OFFSET 0x08
+#define QUEST_GRADE_EPIC 0
+#define QUEST_GRADE_COMMON_UNIQUE 5
+#define QUEST_REWARD_SELECT_VEC_OFFSET 0xd0
+#define QUEST_MAX_CANDIDATES 1500
+#define QUEST_MAX_ACCEPTABLE_REPLY 200
 
 static int quest_number(const char **cursor, unsigned int *value) {
     const char *p = *cursor;
@@ -46,7 +63,13 @@ static int quest_supported(void) {
         {0x0858de80U, 32, 0xcad9c278U}, {0x080cb8fcU, 36, 0xed7a79c8U},
         {0x080cb920U, 28, 0x94126c19U}, {0x080d9ea4U, 32, 0x99dae25dU},
         {0x080cb93cU, 28, 0xc81267e1U}, {0x080cb958U, 32, 0xb3363269U},
-        {0x086485baU, 32, 0xa8a2738cU}, {0x086ac6acU, 424, 0x564a45feU}
+        {0x086485baU, 32, 0xa8a2738cU}, {0x086ac6acU, 424, 0x564a45feU},
+        {0x080da38cU, 16, 0xf1818a0aU}, {0x080cc19bU, 13, 0x69225cf1U},
+        {0x0835fdc6U, 32, 0x7e2caefbU}, {0x0808bae0U, 32, 0xbbddd144U},
+        {0x083480b4U, 48, 0x475c6988U}, {0x086abe31U, 48, 0x780dc70fU},
+        {0x0866da8aU, 64, 0x0a80afd8U}, {0x086ac854U, 64, 0x636b58ddU},
+        {0x08664412U, 48, 0x58afb221U}, {0x0868b044U, 48, 0x4313d554U},
+        {0x086abba8U, 48, 0xb0c0084aU}
     };
     unsigned int i, j;
     if (supported >= 0) return supported;
@@ -62,10 +85,28 @@ static int quest_supported(void) {
 #endif
 }
 
+static int quest_in_active_slots(void *quests, unsigned int qid) {
+    int i;
+    int *ids = (int *)((char *)quests + QUEST_IDS_OFFSET);
+    for (i = 0; i < QUEST_SLOTS; i++) {
+        if ((unsigned int)ids[i] == qid) return 1;
+    }
+    return 0;
+}
+
+static int quest_is_normal_or_epic(void *quest) {
+    int grade;
+    if (!quest) return 0;
+    grade = *(int *)((char *)quest + QUEST_GRADE_OFFSET);
+    return grade == QUEST_GRADE_EPIC || grade == QUEST_GRADE_COMMON_UNIQUE;
+}
+
 static int quest_execute(const char *request, char *result, size_t capacity, int apply) {
     const char *cursor = request;
-    unsigned int group, account, character, expiry, action, count, selected[QUEST_SLOTS];
+    unsigned int group, account, character, expiry, action, count;
+    unsigned int selected[QUEST_SLOTS];
     unsigned int expected[QUEST_SLOTS * 2];
+    unsigned int candidates[QUEST_MAX_CANDIDATES];
     void *manager, *user, *quests;
     int i, j, length;
     if (!quest_number(&cursor, &group) || group < 1 || group > 6) return -1;
@@ -73,13 +114,25 @@ static int quest_execute(const char *request, char *result, size_t capacity, int
     if (!quest_number(&cursor, &account) || !account
         || !quest_number(&cursor, &character) || !character
         || !quest_number(&cursor, &expiry)
-        || !quest_number(&cursor, &action) || action > 1
-        || !quest_number(&cursor, &count) || count > QUEST_SLOTS) return -1;
+        || !quest_number(&cursor, &action) || action > 4
+        || !quest_number(&cursor, &count)) return -1;
     if ((unsigned long)time(NULL) > expiry) return snprintf(result, capacity, "expired\n");
     if (!quest_supported()) return snprintf(result, capacity, "unsupported\n");
     if (action == 0 && count != 0) return -1;
     if (action == 1) {
+        if (count > QUEST_SLOTS) return -1;
         for (i = 0; i < QUEST_SLOTS * 2; i++) if (!quest_number(&cursor, &expected[i])) return -1;
+        for (i = 0; i < (int)count; i++) {
+            if (!quest_number(&cursor, &selected[i]) || !selected[i] || selected[i] > 65535) return -1;
+            for (j = 0; j < i; j++) if (selected[j] == selected[i]) return -1;
+        }
+    } else if (action == 2) {
+        if (count == 0 || count > QUEST_MAX_CANDIDATES) return -1;
+        for (i = 0; i < (int)count; i++) {
+            if (!quest_number(&cursor, &candidates[i]) || !candidates[i] || candidates[i] > 65535) return -1;
+        }
+    } else if (action == 3 || action == 4) {
+        if (count == 0 || count > QUEST_SLOTS) return -1;
         for (i = 0; i < (int)count; i++) {
             if (!quest_number(&cursor, &selected[i]) || !selected[i] || selected[i] > 65535) return -1;
             for (j = 0; j < i; j++) if (selected[j] == selected[i]) return -1;
@@ -105,34 +158,162 @@ static int quest_execute(const char *request, char *result, size_t capacity, int
         }
         return length + snprintf(result + length, capacity - length, "\n");
     }
-    /* Validate the entire snapshot before touching any progress. */
-    for (i = 0; i < QUEST_SLOTS; i++) {
-        if (((unsigned int *)((char *)quests + QUEST_IDS_OFFSET))[i] != expected[i * 2]
-            || ((unsigned int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[i] != expected[i * 2 + 1])
-            return snprintf(result, capacity, "changed\n");
-    }
-    for (j = 0; j < (int)count; j++) {
-        for (i = 0; i < QUEST_SLOTS; i++) if (expected[i * 2] == selected[j] && expected[i * 2 + 1] > 0) break;
-        if (i == QUEST_SLOTS) return snprintf(result, capacity, "changed\n");
-    }
-    if (count && apply) {
-        unsigned int packet[16];
-        quests = quest_write(user); /* Marks quest state for the game's normal persistence. */
-        for (j = 0; j < (int)count; j++) for (i = 0; i < QUEST_SLOTS; i++)
-            if (expected[i * 2] == selected[j]) ((int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[i] = 0;
-        /* Same successful progress packet as CUser::quest_action(35, quest, ...). */
+    if (action == 1) {
+        /* Validate the entire snapshot before touching any progress. */
+        for (i = 0; i < QUEST_SLOTS; i++) {
+            if (((unsigned int *)((char *)quests + QUEST_IDS_OFFSET))[i] != expected[i * 2]
+                || ((unsigned int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[i] != expected[i * 2 + 1])
+                return snprintf(result, capacity, "changed\n");
+        }
         for (j = 0; j < (int)count; j++) {
-            quest_packet_init(packet);
-            quest_packet_header(packet, 1, 35);
-            quest_packet_byte(packet, 1);
-            quest_packet_short(packet, (int)selected[j]);
-            quest_packet_int(packet, 0);
-            quest_packet_finalize(packet, 1);
-            quest_packet_send(user, packet);
-            quest_packet_free(packet);
+            for (i = 0; i < QUEST_SLOTS; i++) if (expected[i * 2] == selected[j] && expected[i * 2 + 1] > 0) break;
+            if (i == QUEST_SLOTS) return snprintf(result, capacity, "changed\n");
+        }
+        if (count && apply) {
+            unsigned int packet[16];
+            quests = quest_write(user); /* Marks quest state for the game's normal persistence. */
+            for (j = 0; j < (int)count; j++) for (i = 0; i < QUEST_SLOTS; i++)
+                if (expected[i * 2] == selected[j]) ((int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[i] = 0;
+            /* Same successful progress packet as CUser::quest_action(35, quest, ...). */
+            for (j = 0; j < (int)count; j++) {
+                quest_packet_init(packet);
+                quest_packet_header(packet, 1, 35);
+                quest_packet_byte(packet, 1);
+                quest_packet_short(packet, (int)selected[j]);
+                quest_packet_int(packet, 0);
+                quest_packet_finalize(packet, 1);
+                quest_packet_send(user, packet);
+                quest_packet_free(packet);
+            }
+        }
+        return snprintf(result, capacity, "completed\n");
+    }
+
+    {
+        int state = quest_get_state(user);
+        void *dm;
+        void *clear;
+        char param[64];
+        if (state != 3 && state != 5) return snprintf(result, capacity, "not-ready\n");
+        if (!apply) return snprintf(result, capacity, "ready\n");
+        dm = quest_data_manager();
+        if (!dm) return snprintf(result, capacity, "not-ready\n");
+        clear = (char *)quests + 4;
+
+        if (action == 2) {
+            unsigned int found[QUEST_MAX_ACCEPTABLE_REPLY];
+            int found_count = 0;
+            memset(param, 0, sizeof(param));
+            quest_select_param_init(param, user);
+            for (i = 0; i < (int)count && found_count < QUEST_MAX_ACCEPTABLE_REPLY; i++) {
+                unsigned int qid = candidates[i];
+                void *q;
+                if (quest_in_active_slots(quests, qid)) continue;
+                if (quest_is_cleared(clear, qid)) continue;
+                q = quest_find(dm, (int)qid);
+                if (!quest_is_normal_or_epic(q)) continue;
+                if (quest_check_acceptable(q, clear, param)) {
+                    found[found_count++] = qid;
+                }
+            }
+            length = snprintf(result, capacity, "acceptable %d", found_count);
+            for (i = 0; i < found_count; i++) {
+                if (length + 12 >= (int)capacity) break;
+                length += snprintf(result + length, capacity - length, " %u", found[i]);
+            }
+            return length + snprintf(result + length, capacity - length, "\n");
+        }
+
+        if (action == 3) {
+            unsigned int accepted[QUEST_SLOTS];
+            int accepted_count = 0;
+            memset(param, 0, sizeof(param));
+            quest_select_param_init(param, user);
+            for (i = 0; i < (int)count; i++) {
+                unsigned int qid = selected[i];
+                void *q;
+                if (quest_in_active_slots(quests, qid)) continue;
+                if (quest_is_cleared(clear, qid)) continue;
+                q = quest_find(dm, (int)qid);
+                if (!quest_is_normal_or_epic(q)) continue;
+                if (!quest_check_acceptable(q, clear, param)) continue;
+                quest_action_fn(user, 0x21, (int)qid, 0, 0);
+                quests = quest_read(user);
+                if (quests && quest_in_active_slots(quests, qid)) {
+                    accepted[accepted_count++] = qid;
+                }
+            }
+            length = snprintf(result, capacity, "accepted %d", accepted_count);
+            for (i = 0; i < accepted_count; i++) {
+                length += snprintf(result + length, capacity - length, " %u", accepted[i]);
+            }
+            return length + snprintf(result + length, capacity - length, "\n");
+        }
+
+        /* action == 4: set trigger = 0, try quest_action(0x24) reward+finish, fallback to finish_quest. */
+        {
+            unsigned int cleared[QUEST_SLOTS];
+            int cleared_count = 0;
+            unsigned int packet[16];
+            for (j = 0; j < (int)count; j++) {
+                unsigned int qid = selected[j];
+                void *q = quest_find(dm, (int)qid);
+                unsigned int *sel_vec;
+                int sel_idx;
+                int slot_idx = -1;
+                if (!quest_is_normal_or_epic(q)) continue;
+                quests = quest_read(user);
+                if (!quests) break;
+                for (i = 0; i < QUEST_SLOTS; i++) {
+                    if ((unsigned int)((int *)((char *)quests + QUEST_IDS_OFFSET))[i] == qid) {
+                        slot_idx = i;
+                        break;
+                    }
+                }
+                if (slot_idx < 0) continue;
+                quests = quest_write(user);
+                ((int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[slot_idx] = 0;
+                quest_packet_init(packet);
+                quest_packet_header(packet, 1, 35);
+                quest_packet_byte(packet, 1);
+                quest_packet_short(packet, (int)qid);
+                quest_packet_int(packet, 0);
+                quest_packet_finalize(packet, 1);
+                quest_packet_send(user, packet);
+                quest_packet_free(packet);
+
+                sel_vec = (unsigned int *)((char *)q + QUEST_REWARD_SELECT_VEC_OFFSET);
+                sel_idx = (sel_vec[0] != sel_vec[1]) ? 0 : -1;
+                quest_action_fn(user, 0x24, (int)qid, sel_idx, 1);
+
+                quests = quest_read(user);
+                if (quests && quest_in_active_slots(quests, qid)) {
+                    void *writable = quest_write(user);
+                    quest_finish_fn(writable, (int)qid);
+                    quest_on_clear_fn(user, (int)qid, 0);
+                }
+                quests = quest_read(user);
+                if (!quests || !quest_in_active_slots(quests, qid)) {
+                    cleared[cleared_count++] = qid;
+                }
+            }
+            if (cleared_count > 0) {
+                quest_send_clear_list(user);
+                quests = quest_read(user);
+                if (quests) {
+                    quest_packet_init(packet);
+                    quest_get_quest_info(quests, packet);
+                    quest_packet_send(user, packet);
+                    quest_packet_free(packet);
+                }
+            }
+            length = snprintf(result, capacity, "cleared %d", cleared_count);
+            for (i = 0; i < cleared_count; i++) {
+                length += snprintf(result + length, capacity - length, " %u", cleared[i]);
+            }
+            return length + snprintf(result + length, capacity - length, "\n");
         }
     }
-    return snprintf(result, capacity, "completed\n");
 }
 
 static void process_quest_requests(void) {
@@ -154,7 +335,7 @@ static void process_quest_requests(void) {
     if (!dir) return;
     while (processed < 4 && (entry = readdir(dir)) != NULL) {
         char path[MAX_PATH_SIZE], claimed[MAX_PATH_SIZE], done[MAX_PATH_SIZE], temp[MAX_PATH_SIZE];
-        char payload[2048], result[1024];
+        char payload[8192], result[2048];
         int fd, length, size;
         if (!request_name(entry->d_name)) continue;
         if (snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name) >= (int)sizeof(path)

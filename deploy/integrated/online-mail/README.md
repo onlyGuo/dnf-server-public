@@ -9,7 +9,7 @@
 组件需与已有 `/dp2/libhook.so` 同时加载。重新编译时使用兼容游戏运行库的 32 位 Linux 工具链，并保留帧指针，例如：
 
 ```bash
-gcc -m32 -O2 -fPIC -fno-omit-frame-pointer -shared \
+gcc -m32 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fno-omit-frame-pointer -shared \
   -o mail_notify.so mail_notify.c -ldl -lpthread
 ```
 

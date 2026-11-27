@@ -2,6 +2,9 @@
  * DNF mailbox notification bridge. Runs only inside a supported game process.
  * It accepts fixed-format local requests and calls the game's own mail notifier.
  */
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -121,6 +124,7 @@ static int initialized;
 
 #ifndef DNF_MAIL_FAKE_GAME
 #include "quest_actions.h"
+#include "character_actions.h"
 #endif
 
 static int interval_elapsed(const struct timeval *now, const struct timeval *last, long interval_us) {
@@ -212,6 +216,7 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
                 process_requests(mail_dir, server_group, notify_game);
 #ifndef DNF_MAIL_FAKE_GAME
                 process_quest_requests();
+                process_character_requests();
 #endif
             }
         }

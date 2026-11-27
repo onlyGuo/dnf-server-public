@@ -16,7 +16,10 @@ import com.aiyi.game.dnfserver.pvf.PvfManager;
 import com.aiyi.game.dnfserver.service.CharacService;
 import com.aiyi.game.dnfserver.service.PostalService;
 import com.aiyi.game.dnfserver.security.OwnershipService;
+import com.aiyi.game.dnfserver.character.CharacterProgressionService;
+import com.aiyi.game.dnfserver.character.OnlineCharacterBridge;
 import com.aiyi.game.dnfserver.quest.OnlineQuestBridge;
+import com.aiyi.game.dnfserver.quest.QuestRequirementHelper;
 import com.aiyi.game.dnfserver.utils.ChinaseUtil;
 import com.xiaoyouma.dnf.parser.pvf.model.Pvf;
 import org.springframework.stereotype.Service;
@@ -54,6 +57,12 @@ public class CharacServiceImpl implements CharacService {
 
     @Resource
     private OnlineQuestBridge onlineQuests;
+
+    @Resource
+    private OnlineCharacterBridge onlineCharacters;
+
+    @Resource
+    private CharacterProgressionService progression;
 
     @Override
     public ResultPage<CharacInfo> list(Integer levMin, Integer levMax, Integer job,
@@ -105,6 +114,7 @@ public class CharacServiceImpl implements CharacService {
                     characInfo.setAccountname(mapper.get(characInfo.getMid()).getAccountname());
                 }
             });
+            attachPvpInfo(list.getList());
         }
         return list;
     }
@@ -124,6 +134,7 @@ public class CharacServiceImpl implements CharacService {
         for (CharacInfo characInfo: list){
             ChinaseUtil.toSimple(characInfo);
         }
+        attachPvpInfo(list);
         return list;
     }
 
@@ -164,19 +175,32 @@ public class CharacServiceImpl implements CharacService {
             List<Integer> direct = tasks.stream().filter(task -> task.getType().isCatFinish())
                     .map(TaskVO::getId).collect(Collectors.toList());
             onlineQuests.complete(character, snapshot, direct);
+            List<TaskItemVO> needed = tasks.stream()
+                    .filter(task -> !task.getType().isCatFinish() && task.getItems() != null)
+                    .flatMap(task -> task.getItems().stream())
+                    .collect(Collectors.toList());
+            QuestRequirementHelper.DeliverySummary summary = QuestRequirementHelper.summarizeRequirements(needed);
+            if (!summary.isEmpty()) {
+                QuestRequirementHelper.deliverDirectly(onlineCharacters, character, summary);
+            }
+            return;
         }
         tasks.forEach(task -> {
             if (task.getType().isCatFinish()){
-                if (snapshot != null) return;
                 // 直接完成
                 characInfoDao.execute("UPDATE `taiwan_cain`.`new_charac_quest` SET play_" + task.getNo() +
                         "_trigger = 0 WHERE charac_no = ?", characId);
             }else{
-                // 物品收集类任务，发邮件任务材料
+                // 物品收集类任务，离线时通过邮件下发任务材料
                 for (TaskItemVO item: task.getItems()){
                     Postal postal = new Postal();
-                    postal.setItemId(item.getId());
-                    postal.setAddInfo(item.getCount());
+                    if (item.getId() == 0) {
+                        postal.setGold(item.getCount());
+                        postal.setAddInfo(0);
+                    } else {
+                        postal.setItemId(item.getId());
+                        postal.setAddInfo(item.getCount());
+                    }
                     postal.setReceiveCharacNo(characId + "");
                     postal.setSendCharacName("Task materials");
                     postalService.sendMail(postal);
@@ -205,30 +229,107 @@ public class CharacServiceImpl implements CharacService {
                 int taskId = Integer.parseInt(map.get("play_" + i).toString());
                 int trigger = Integer.parseInt(map.get("play_" + i + "_trigger").toString());
                 if (taskId > 0 && trigger > 0){
-                    TaskVO taskVO = new TaskVO();
-                    taskVO.setId(taskId);
-                    taskVO.setNo(i);
-                    if (!questList.containsKey(taskId + "")){
-                        throw new IllegalArgumentException("PVF 中找不到任务 " + taskId + "，请先同步服务的 PVF");
-                    }
-                    JSONObject script = pvf.getScript("n_quest/" + questList.getStr(taskId + ""));
-                    String typeStr = script.getJSONArray("[type]").getStr(0);
-                    taskVO.setType(TaskType.forType(typeStr));
-                    tasks.add(taskVO);
-                    if (!taskVO.getType().isCatFinish()){
-                        List<TaskItemVO> taskItemS = new ArrayList<>();
-                        JSONArray jsonArray = script.getJSONArray("[int data]");
-                        for (int j = 0; j < jsonArray.size(); j++) {
-                            TaskItemVO taskItemVO = new TaskItemVO();
-                            taskItemVO.setId(jsonArray.getInt(j));
-                            taskItemVO.setCount(jsonArray.getInt(++j));
-                            taskItemS.add(taskItemVO);
-                        }
-                        taskVO.setItems(taskItemS);
-                    }
+                    QuestRequirementHelper.QuestDefinition def =
+                            QuestRequirementHelper.readQuest(pvf, questList, taskId, true);
+                    tasks.add(QuestRequirementHelper.toTaskVo(def, i));
                 }
             }
         });
         return tasks;
+    }
+
+    @Override
+    public synchronized Map<String, Object> updateLevel(Long characId, int lev) {
+        CharacInfo character = ownership.requireCharacter(characId);
+        int exp = progression.expForLevel(lev);
+        boolean appliedOnline = onlineCharacters.updateLevel(character, lev, exp);
+        // Keep DB in sync even when applied live in game memory so admin UI refreshes match immediately.
+        characInfoDao.execute(
+                "UPDATE `taiwan_cain`.`charac_info` SET `lev` = ?, `exp` = ? WHERE `charac_no` = ?",
+                lev, exp, characId);
+        Map<String, Object> result = new LinkedHashMap<>(3);
+        result.put("notification", appliedOnline ? "applied" : "offline");
+        result.put("lev", lev);
+        result.put("exp", exp);
+        return result;
+    }
+
+    @Override
+    public synchronized Map<String, Object> updatePvpGrade(Long characId, int pvpGrade) {
+        CharacInfo character = ownership.requireCharacter(characId);
+        int pvpPoint = progression.pvpPointForGrade(pvpGrade);
+        boolean appliedOnline = onlineCharacters.updatePvpGrade(character, pvpGrade, pvpPoint);
+        List<Map<String, Object>> existing = characInfoDao.listBySql(
+                "SELECT charac_no FROM `taiwan_cain`.`pvp_result` WHERE charac_no = ?", characId);
+        if (existing.isEmpty()) {
+            characInfoDao.execute(
+                    "INSERT INTO `taiwan_cain`.`pvp_result` (`charac_no`, `pvp_grade`, `pvp_point`) VALUES (?, ?, ?)",
+                    characId, pvpGrade, pvpPoint);
+        } else {
+            characInfoDao.execute(
+                    "UPDATE `taiwan_cain`.`pvp_result` SET `pvp_grade` = ?, `pvp_point` = ? WHERE `charac_no` = ?",
+                    pvpGrade, pvpPoint, characId);
+        }
+        Map<String, Object> result = new LinkedHashMap<>(3);
+        result.put("notification", appliedOnline ? "applied" : "offline");
+        result.put("pvpGrade", pvpGrade);
+        result.put("pvpPoint", pvpPoint);
+        return result;
+    }
+
+    private void attachPvpInfo(List<CharacInfo> characters) {
+        if (characters == null || characters.isEmpty()) {
+            return;
+        }
+        StringBuilder placeholders = new StringBuilder();
+        List<Object> ids = new ArrayList<>(characters.size());
+        for (CharacInfo info : characters) {
+            info.setPvpGrade(0);
+            info.setPvpPoint(0);
+            if (!ids.isEmpty()) {
+                placeholders.append(',');
+            }
+            placeholders.append('?');
+            ids.add(info.getCharacNo());
+        }
+        List<Map<String, Object>> rows = characInfoDao.listBySql(
+                "SELECT charac_no, pvp_grade, pvp_point FROM `taiwan_cain`.`pvp_result` WHERE charac_no IN (" + placeholders + ")",
+                ids.toArray());
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        Map<Integer, Map<String, Object>> byCharac = new HashMap<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            Object characObj = getIgnoreCase(row, "charac_no");
+            if (characObj instanceof Number) {
+                byCharac.put(((Number) characObj).intValue(), row);
+            }
+        }
+        for (CharacInfo info : characters) {
+            Map<String, Object> row = byCharac.get(info.getCharacNo());
+            if (row == null) {
+                continue;
+            }
+            Object gradeObj = getIgnoreCase(row, "pvp_grade");
+            Object pointObj = getIgnoreCase(row, "pvp_point");
+            if (gradeObj instanceof Number) {
+                info.setPvpGrade(((Number) gradeObj).intValue());
+            }
+            if (pointObj instanceof Number) {
+                info.setPvpPoint(((Number) pointObj).intValue());
+            }
+        }
+    }
+
+    private static Object getIgnoreCase(Map<String, Object> row, String key) {
+        if (row.containsKey(key)) {
+            return row.get(key);
+        }
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            if (key.equalsIgnoreCase(entry.getKey())) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 }

@@ -1,5 +1,9 @@
 package com.aiyi.game.dnfserver.service.impl;
 
+import com.aiyi.core.beans.Method;
+import com.aiyi.core.beans.ResultPage;
+import com.aiyi.core.beans.Sort;
+import com.aiyi.core.enums.OrderBy;
 import com.aiyi.core.exception.ValidationException;
 import com.aiyi.core.util.thread.ThreadUtil;
 import com.aiyi.game.dnfserver.dao.AccountVODao;
@@ -34,9 +38,22 @@ public class AssistConfigServiceImpl implements AssistConfigService {
 
     private static final int SINGLETON_ID = 1;
 
+    private AssistConfig findSingleton() {
+        AssistConfig cfg = assistConfigDao.get(SINGLETON_ID);
+        if (cfg != null) {
+            return cfg;
+        }
+        ResultPage<AssistConfig> page = assistConfigDao.list(
+                Method.createDefault().orderBy(Sort.of(AssistConfig::getId, OrderBy.ASC)), 1, 1);
+        if (page != null && page.getList() != null && !page.getList().isEmpty()) {
+            return page.getList().get(0);
+        }
+        return null;
+    }
+
     @Override
     public Map<String, Object> getConfig() {
-        AssistConfig cfg = assistConfigDao.get(SINGLETON_ID);
+        AssistConfig cfg = findSingleton();
         if (cfg == null) {
             cfg = new AssistConfig();
             cfg.setId(SINGLETON_ID);
@@ -69,8 +86,9 @@ public class AssistConfigServiceImpl implements AssistConfigService {
             throw new ValidationException("参数不能为空");
         }
 
-        AssistConfig exists = assistConfigDao.get(SINGLETON_ID);
-        if (exists == null) {
+        AssistConfig exists = findSingleton();
+        boolean isNew = (exists == null);
+        if (isNew) {
             exists = new AssistConfig();
             exists.setId(SINGLETON_ID);
         }
@@ -78,7 +96,7 @@ public class AssistConfigServiceImpl implements AssistConfigService {
         exists.setConfigJson(JSON.toJSONString(config));
         exists.setUpdateTime(new Date());
 
-        if (assistConfigDao.get(SINGLETON_ID) == null) {
+        if (isNew) {
             assistConfigDao.add(exists);
         } else {
             assistConfigDao.update(exists);
