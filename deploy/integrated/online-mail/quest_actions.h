@@ -23,6 +23,14 @@ static int (* volatile quest_finish_fn)(void *, int) = (int (*)(void *, int))(ui
 static void (* volatile quest_on_clear_fn)(void *, int, int) = (void (*)(void *, int, int))(uintptr_t)0x08664412;
 static void (* volatile quest_send_clear_list)(void *) = (void (*)(void *))(uintptr_t)0x0868b044;
 static void (* volatile quest_get_quest_info)(void *, void *) = (void (*)(void *, void *))(uintptr_t)0x086abba8;
+static int (* volatile quest_reward_fn)(void *, int, int, int) = (int (*)(void *, int, int, int))(uintptr_t)0x0866ea92;
+static int (* volatile quest_set_cleared_fn)(void *, unsigned int) = (int (*)(void *, unsigned int))(uintptr_t)0x0808ba78;
+static void (* volatile quest_inc_qp_fn)(void *, int, int, int) = (void (*)(void *, int, int, int))(uintptr_t)0x0868ac66;
+static void (* volatile quest_inc_piece_fn)(void *, int, int, int) = (void (*)(void *, int, int, int))(uintptr_t)0x0868af66;
+static void (* volatile quest_send_qp_fn)(void *) = (void (*)(void *))(uintptr_t)0x0868ac24;
+static void (* volatile quest_send_piece_fn)(void *) = (void (*)(void *))(uintptr_t)0x0868af2c;
+#define QUEST_QP_OFFSET 0x138
+#define QUEST_PIECE_OFFSET 0x13a
 
 /* Layout established from UserQuest::set_trigger and get_quest. */
 #define QUEST_IDS_OFFSET 0x7538
@@ -250,10 +258,14 @@ static int quest_execute(const char *request, char *result, size_t capacity, int
             return length + snprintf(result + length, capacity - length, "\n");
         }
 
-        /* action == 4: set trigger = 0, try quest_action(0x24) reward+finish, fallback to finish_quest. */
+        /* action == 4: complete quests without tripping quest_action(0x24)'s
+         * 2/sec anti-hack (0x192) throttle or leaving desynced active slots on
+         * DNF.exe when reward turn-in declines. */
         {
             unsigned int cleared[QUEST_SLOTS];
+            unsigned int debug_cleared[QUEST_SLOTS];
             int cleared_count = 0;
+            int debug_cleared_count = 0;
             unsigned int packet[16];
             for (j = 0; j < (int)count; j++) {
                 unsigned int qid = selected[j];
@@ -261,41 +273,82 @@ static int quest_execute(const char *request, char *result, size_t capacity, int
                 unsigned int *sel_vec;
                 int sel_idx;
                 int slot_idx = -1;
+                int orig_trigger = 0;
+                int reward_err;
                 if (!quest_is_normal_or_epic(q)) continue;
                 quests = quest_read(user);
                 if (!quests) break;
                 for (i = 0; i < QUEST_SLOTS; i++) {
                     if ((unsigned int)((int *)((char *)quests + QUEST_IDS_OFFSET))[i] == qid) {
                         slot_idx = i;
+                        orig_trigger = ((int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[i];
                         break;
                     }
                 }
                 if (slot_idx < 0) continue;
                 quests = quest_write(user);
                 ((int *)((char *)quests + QUEST_TRIGGERS_OFFSET))[slot_idx] = 0;
-                quest_packet_init(packet);
-                quest_packet_header(packet, 1, 35);
-                quest_packet_byte(packet, 1);
-                quest_packet_short(packet, (int)qid);
-                quest_packet_int(packet, 0);
-                quest_packet_finalize(packet, 1);
-                quest_packet_send(user, packet);
-                quest_packet_free(packet);
+                if (orig_trigger != 0) {
+                    quest_packet_init(packet);
+                    quest_packet_header(packet, 1, 35);
+                    quest_packet_byte(packet, 1);
+                    quest_packet_short(packet, (int)qid);
+                    quest_packet_int(packet, 0);
+                    quest_packet_finalize(packet, 1);
+                    quest_packet_send(user, packet);
+                    quest_packet_free(packet);
+                }
 
                 sel_vec = (unsigned int *)((char *)q + QUEST_REWARD_SELECT_VEC_OFFSET);
                 sel_idx = (sel_vec[0] != sel_vec[1]) ? 0 : -1;
-                quest_action_fn(user, 0x24, (int)qid, sel_idx, 1);
-
-                quests = quest_read(user);
-                if (quests && quest_in_active_slots(quests, qid)) {
+                reward_err = quest_reward_fn(user, (int)qid, sel_idx, 1);
+                if (reward_err <= 0) {
                     void *writable = quest_write(user);
                     quest_finish_fn(writable, (int)qid);
                     quest_on_clear_fn(user, (int)qid, 0);
-                }
-                quests = quest_read(user);
-                if (!quests || !quest_in_active_slots(quests, qid)) {
+                    cleared[cleared_count++] = qid;
+                } else {
+                    void *writable = quest_write(user);
+                    int qp = (int)*(const short *)((const char *)q + QUEST_QP_OFFSET);
+                    int piece = (int)*(const short *)((const char *)q + QUEST_PIECE_OFFSET);
+                    ((int *)((char *)writable + QUEST_TRIGGERS_OFFSET))[slot_idx] =
+                        orig_trigger != 0 ? orig_trigger : 1;
+                    quest_action_fn(user, 0x22, (int)qid, 0, 0);
+                    quests = quest_read(user);
+                    if (quests && quest_in_active_slots(quests, qid)) {
+                        writable = quest_write(user);
+                        for (i = 0; i < QUEST_SLOTS; i++) {
+                            if ((unsigned int)((int *)((char *)writable + QUEST_IDS_OFFSET))[i] == qid) {
+                                ((int *)((char *)writable + QUEST_TRIGGERS_OFFSET))[i] = 0;
+                                break;
+                            }
+                        }
+                        quest_finish_fn(writable, (int)qid);
+                    }
+                    writable = quest_write(user);
+                    if (writable) {
+                        quest_set_cleared_fn((char *)writable + 4, qid);
+                    }
+                    if (qp > 0) quest_inc_qp_fn(user, qp, (int)qid, 1);
+                    if (piece > 0) quest_inc_piece_fn(user, piece, (int)qid, 1);
+                    quest_on_clear_fn(user, (int)qid, 0);
+                    debug_cleared[debug_cleared_count++] = qid;
                     cleared[cleared_count++] = qid;
                 }
+            }
+            if (debug_cleared_count > 0) {
+                quest_send_qp_fn(user);
+                quest_send_piece_fn(user);
+                quest_packet_init(packet);
+                quest_packet_header(packet, 1, 0x1c9);
+                quest_packet_byte(packet, 1);
+                quest_packet_short(packet, debug_cleared_count);
+                for (i = 0; i < debug_cleared_count; i++) {
+                    quest_packet_short(packet, (int)debug_cleared[i]);
+                }
+                quest_packet_finalize(packet, 1);
+                quest_packet_send(user, packet);
+                quest_packet_free(packet);
             }
             if (cleared_count > 0) {
                 quest_send_clear_list(user);

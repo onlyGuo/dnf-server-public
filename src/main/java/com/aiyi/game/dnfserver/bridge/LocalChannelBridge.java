@@ -37,19 +37,37 @@ public final class LocalChannelBridge {
     }
 
     public boolean isAccountOnline(CharacInfo character) {
+        return character != null && isAccountIdOnline(character.getMid());
+    }
+
+    public boolean isAccountIdOnline(long accountId) {
         if (group < 1 || group > 6) {
             throw new IllegalArgumentException("游戏大区配置无效");
         }
+        if (accountId <= 0 || accountId > Integer.MAX_VALUE) {
+            return false;
+        }
         List<Integer> states = jdbc.queryForList(
                 "SELECT login_status FROM taiwan_login.login_account_" + group + " WHERE m_id=?",
-                Integer.class, character.getMid());
+                Integer.class, accountId);
         return !states.isEmpty() && states.get(0) != 0;
     }
 
     public String request(CharacInfo character, String operation, String notReadyMessage) {
-        if (character.getCharacNo() <= 0 || character.getMid() <= 0 || character.getMid() > Integer.MAX_VALUE) {
+        if (character == null || character.getCharacNo() <= 0 || character.getMid() <= 0 || character.getMid() > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("角色或账号无效");
         }
+        return sendRequest(character.getMid(), character.getCharacNo(), operation, notReadyMessage);
+    }
+
+    public String requestAccount(long accountId, String operation, String notReadyMessage) {
+        if (accountId <= 0 || accountId > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("账号无效");
+        }
+        return sendRequest(accountId, 0, operation, notReadyMessage);
+    }
+
+    private String sendRequest(long accountId, int characNo, String operation, String notReadyMessage) {
         String id = UUID.randomUUID().toString().replace("-", "");
         Path pending = directory.resolve(id + ".req");
         Path temporary = directory.resolve(id + ".tmp");
@@ -59,7 +77,7 @@ public final class LocalChannelBridge {
                 throw new IllegalArgumentException(notReadyMessage);
             }
             long expires = System.currentTimeMillis() / 1000 + 5;
-            String data = group + " " + character.getMid() + " " + character.getCharacNo()
+            String data = group + " " + accountId + " " + characNo
                     + " " + expires + " " + operation + "\n";
             Files.write(temporary, data.getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
             Files.move(temporary, pending, StandardCopyOption.ATOMIC_MOVE);

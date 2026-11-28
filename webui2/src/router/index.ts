@@ -141,6 +141,14 @@ const routes: Array<RouteRecordRaw> = [
                         meta: {
                             title: '玩家角色管理'
                         }
+                    },
+                    {
+                        path: 'sanctions',
+                        name: 'SanctionsManager',
+                        component: () => import('../views/admin/player/SanctionsManager.vue'),
+                        meta: {
+                            title: '制裁管理'
+                        }
                     }
                 ]
             },
@@ -195,6 +203,18 @@ const routes: Array<RouteRecordRaw> = [
                 name: 'ChannelManager',
                 component: () => import('../views/admin/channel/ChannelManager.vue'),
                 meta: { title: '频道管理' }
+            },
+            {
+                path: 'server',
+                meta: { title: '服务器配置' },
+                children: [
+                    {
+                        path: 'config',
+                        name: 'ServerConfig',
+                        component: () => import('../views/admin/server/ServerConfig.vue'),
+                        meta: { title: '服务器配置' }
+                    }
+                ]
             },
             {
                 path: 'database',

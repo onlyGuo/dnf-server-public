@@ -31,6 +31,20 @@ static void (* volatile charac_clear_useless_effect)(void *, unsigned int) = (vo
 static void (* volatile charac_update_effect_item_info)(void *, unsigned int) = (void (*)(void *, unsigned int))(uintptr_t)0x08658d90;
 static void (* volatile charac_process_special_effect)(void *, unsigned int) = (void (*)(void *, unsigned int))(uintptr_t)0x08659b60;
 static unsigned char (* volatile charac_send_effect_item_info)(void *, unsigned int) = (unsigned char (*)(void *, unsigned int))(uintptr_t)0x08659366;
+static void (* volatile charac_packet_header)(void *, int, int) = (void (*)(void *, int, int))(uintptr_t)0x080cb8fc;
+static void (* volatile charac_packet_short)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080d9ea4;
+static void (* volatile charac_packet_finalize)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080cb958;
+static void (* volatile charac_set_trade_punish_type)(void *, int) = (void (*)(void *, int))(uintptr_t)0x08689890;
+static void (* volatile charac_del_trade_punish_type)(void *, int) = (void (*)(void *, int))(uintptr_t)0x086898c2;
+static int (* volatile charac_get_trade_punish_type)(void *) = (int (*)(void *))(uintptr_t)0x0868995a;
+static void (* volatile charac_set_trade_punish_over30)(void *, int) = (void (*)(void *, int))(uintptr_t)0x08689850;
+static void (* volatile charac_disconn_sig)(void *, int, int, int) = (void (*)(void *, int, int, int))(uintptr_t)0x086489f4;
+/* Server-side custom buffs: CStackableItem::IsExpAffect, CUserCharacInfo::SetExpAffectItemEffect/luck point accessors. */
+static unsigned char (* volatile charac_is_exp_affect)(void *) = (unsigned char (*)(void *))(uintptr_t)0x08694736;
+static void (* volatile charac_set_exp_affect)(void *, int, float) = (void (*)(void *, int, float))(uintptr_t)0x0863be1c;
+static int (* volatile charac_get_luck)(void *) = (int (*)(void *))(uintptr_t)0x0822f828;
+static void (* volatile charac_set_luck)(void *, int) = (void (*)(void *, int))(uintptr_t)0x0864670a;
+static void (* volatile charac_enable_save_stat)(void *) = (void (*)(void *))(uintptr_t)0x0819a870;
 
 #define CHARAC_PVP_POINT_OFFSET 0x08
 #define CHARAC_PVP_GRADE_OFFSET 0x14
@@ -39,6 +53,10 @@ static unsigned char (* volatile charac_send_effect_item_info)(void *, unsigned 
 #define CHARAC_MAX_BUFFS 50
 #define CHARAC_MAX_BUFF_DURATION 2592000U
 #define CHARAC_SYSTEM_TIME_ADDR 0x0941f714U
+#define CHARAC_LUCK_MAX 99999U
+#define CHARAC_MAX_LUCK_BUFFS 32
+#define CHARAC_EXP_BONUS_MIN_PERMILLE 100U
+#define CHARAC_EXP_BONUS_MAX_PERMILLE 99000U
 
 static int charac_u32(const char **cursor, unsigned int *value) {
     const char *p = *cursor;
@@ -76,7 +94,14 @@ static int charac_supported(void) {
         {0x080cbc9eU, 32, 0xcc71a544U}, {0x0865ec0eU, 64, 0x8bd9e10cU},
         {0x08696a44U, 16, 0xee1d32b2U}, {0x08659ef4U, 32, 0x053cefffU},
         {0x08658d90U, 64, 0xfa2d0bdfU}, {0x08659b60U, 48, 0x3f225790U},
-        {0x08659366U, 64, 0xad73f32fU}
+        {0x08659366U, 64, 0xad73f32fU}, {0x080cb8fcU, 16, 0xdf6702cbU},
+        {0x080d9ea4U, 16, 0x887b3767U}, {0x080cb958U, 16, 0x0628c9beU},
+        {0x08689890U, 32, 0xaf96e135U}, {0x086898c2U, 32, 0x27c5b954U},
+        {0x0868995aU, 14, 0x3df92500U}, {0x08689850U, 32, 0x29c96fd8U},
+        {0x086489f4U, 32, 0x4d6dab73U},
+        {0x08694736U, 15, 0x2935e798U}, {0x0863be1cU, 55, 0x22e41885U},
+        {0x0822f828U, 34, 0x7cb735d7U}, {0x0864670aU, 149, 0xc2b79a4bU},
+        {0x0819a870U, 12, 0x3cd5f02eU}
     };
     unsigned int i, j;
     if (supported >= 0) return supported;
@@ -102,9 +127,102 @@ struct charac_effect_vec {
     struct charac_effect_entry *end;
 };
 
+/* Luck-point buff: keeps the character's luck point (item rarity multiplier) at or above a floor for a period. */
+struct charac_luck_buff {
+    unsigned int account;
+    unsigned int character;
+    int floor;
+    int original;
+    unsigned long expires;
+};
+
+static struct charac_luck_buff charac_luck_buffs[CHARAC_MAX_LUCK_BUFFS];
+static int charac_luck_count;
+static unsigned long charac_luck_last_tick;
+
+static void charac_attach_effect(void *user, void *dm, unsigned int item_id, unsigned int dur_sec, unsigned int now_sec) {
+    struct charac_effect_vec *vec = (struct charac_effect_vec *)charac_effect_item_list(user);
+    void *item = charac_find_item(dm, (int)item_id);
+    charac_process_effect_item(user, item, item_id, now_sec);
+    if (vec && vec->begin && vec->end >= vec->begin) {
+        struct charac_effect_entry *p = vec->end;
+        while (p > vec->begin) {
+            --p;
+            if (p->item_id == item_id) {
+                p->end_time = now_sec + dur_sec;
+                break;
+            }
+        }
+    }
+    charac_process_special_effect(user, item_id);
+}
+
+static int charac_user_ready(void *manager, const struct charac_luck_buff *buff, void **user_out) {
+    void *user = charac_user(manager, buff->account);
+    int state;
+    if (!user || charac_character(user) != buff->character) return 0;
+    state = charac_get_state(user);
+    if (state != 3 && state != 5) return 0;
+    *user_out = user;
+    return 1;
+}
+
+/* Called from the main loop; re-applies luck floors and restores the original luck when a buff ends. */
+static void charac_custom_tick(void) {
+    unsigned long now = (unsigned long)time(NULL);
+    void *manager;
+    int i;
+    if (!charac_luck_count || now == charac_luck_last_tick) return;
+    charac_luck_last_tick = now;
+    manager = charac_manager();
+    if (!manager) return;
+    for (i = 0; i < charac_luck_count; ) {
+        struct charac_luck_buff *buff = &charac_luck_buffs[i];
+        void *user = NULL;
+        int ready = charac_user_ready(manager, buff, &user);
+        int expired = now >= buff->expires;
+        if (ready) {
+            int current = charac_get_luck(user);
+            if (expired) {
+                if (current > buff->original) {
+                    charac_enable_save_stat(user);
+                    charac_set_luck(user, buff->original);
+                }
+            } else if (current < buff->floor) {
+                charac_enable_save_stat(user);
+                charac_set_luck(user, buff->floor);
+            }
+        }
+        if (expired) {
+            charac_luck_buffs[i] = charac_luck_buffs[--charac_luck_count];
+            continue;
+        }
+        i++;
+    }
+}
+
+static void charac_register_luck_buff(unsigned int account, unsigned int character, int floor, int original, unsigned long expires) {
+    int i;
+    for (i = 0; i < charac_luck_count; i++) {
+        struct charac_luck_buff *buff = &charac_luck_buffs[i];
+        if (buff->account == account && buff->character == character) {
+            if (floor > buff->floor) buff->floor = floor;
+            if (expires > buff->expires) buff->expires = expires;
+            return;
+        }
+    }
+    if (charac_luck_count >= CHARAC_MAX_LUCK_BUFFS) i = 0; /* replace the oldest slot rather than failing */
+    else i = charac_luck_count++;
+    charac_luck_buffs[i].account = account;
+    charac_luck_buffs[i].character = character;
+    charac_luck_buffs[i].floor = floor;
+    charac_luck_buffs[i].original = original;
+    charac_luck_buffs[i].expires = expires;
+}
+
 static int character_execute(const char *request, char *result, size_t capacity, int apply) {
     const char *cursor = request;
-    unsigned int group, account, character, expiry, action, arg1 = 0, arg2 = 0, count = 0;
+    unsigned int group, account, character, expiry, action, arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0, count = 0;
     unsigned int pair_a[CHARAC_MAX_BUFFS], pair_b[CHARAC_MAX_BUFFS];
     unsigned int i;
     void *manager, *user;
@@ -112,9 +230,10 @@ static int character_execute(const char *request, char *result, size_t capacity,
     if (!charac_u32(&cursor, &group) || group < 1 || group > 6) return -1;
     if (group != server_group) return 0;
     if (!charac_u32(&cursor, &account) || !account || account > 2147483647U
-        || !charac_u32(&cursor, &character) || !character || character > 2147483647U
+        || !charac_u32(&cursor, &character) || character > 2147483647U
         || !charac_u32(&cursor, &expiry)
-        || !charac_u32(&cursor, &action) || action > 4) return -1;
+        || !charac_u32(&cursor, &action) || action > 6) return -1;
+    if (!character && action != 5) return -1;
     if (action == 2 || action == 4) {
         unsigned int max_count = action == 2 ? CHARAC_MAX_ITEM_PAIRS : CHARAC_MAX_BUFFS;
         if (!charac_u32(&cursor, &count) || !count || count > max_count) return -1;
@@ -126,6 +245,7 @@ static int character_execute(const char *request, char *result, size_t capacity,
         }
     } else {
         if (!charac_u32(&cursor, &arg1) || !charac_u32(&cursor, &arg2)) return -1;
+        if (action == 6 && (!charac_u32(&cursor, &arg3) || !charac_u32(&cursor, &arg4))) return -1;
     }
     if (*cursor == '\n') cursor++;
     if (*cursor) return -1;
@@ -134,11 +254,49 @@ static int character_execute(const char *request, char *result, size_t capacity,
     if (action == 0 && (arg1 < 1 || arg1 > 200)) return -1;
     if (action == 1 && (arg1 > 37 || arg2 > 2147483647U)) return -1;
     if (action == 3 && (arg1 == 0 || arg1 > 2147483647U || arg2 != 0)) return -1;
+    if (action == 5 && (arg1 > 2 || (arg1 == 1 && arg2 == 0))) return -1;
+    if (action == 6) {
+        /* kind 1: exp multiplier (arg2 carrier item, arg3 seconds, arg4 bonus permille);
+         * kind 2: luck point floor (arg2 floor, arg3 seconds or 0 for instant, arg4 must be 0). */
+        if (arg1 == 1) {
+            if (!arg2 || arg2 > 2147483647U || !arg3 || arg3 > CHARAC_MAX_BUFF_DURATION
+                || arg4 < CHARAC_EXP_BONUS_MIN_PERMILLE || arg4 > CHARAC_EXP_BONUS_MAX_PERMILLE) return -1;
+        } else if (arg1 == 2) {
+            if (!arg2 || arg2 > CHARAC_LUCK_MAX || arg3 > CHARAC_MAX_BUFF_DURATION || arg4 != 0) return -1;
+        } else {
+            return -1;
+        }
+    }
 
     manager = charac_manager();
     if (!manager) return 0;
     user = charac_user(manager, account);
     if (!user) return 0;
+    if (action == 5) {
+        if (!apply) return snprintf(result, capacity, "ready\n");
+        if (arg1 == 0) {
+            int prev = charac_get_trade_punish_type(user);
+            charac_del_trade_punish_type(user, prev | 0xff);
+            charac_set_trade_punish_over30(user, 0);
+            if (prev & 0x20) {
+                unsigned int packet[16];
+                charac_packet_init(packet);
+                charac_packet_header(packet, 0, 0x13f);
+                charac_packet_short(packet, 2);
+                charac_packet_short(packet, 0x20);
+                charac_packet_finalize(packet, 1);
+                charac_packet_send(user, packet);
+                charac_packet_free(packet);
+            }
+            return snprintf(result, capacity, "punish-cleared %d\n", prev);
+        }
+        if (arg1 == 1) {
+            charac_set_trade_punish_type(user, (int)arg2);
+            return snprintf(result, capacity, "punish-set %u\n", arg2);
+        }
+        charac_disconn_sig(user, (int)(arg2 > 0 ? arg2 : 0x2e), 1, 0);
+        return snprintf(result, capacity, "kicked\n");
+    }
     if (charac_character(user) != character) return snprintf(result, capacity, "other-character\n");
     state = charac_get_state(user);
     if (state != 3 && state != 5) return snprintf(result, capacity, "not-ready\n");
@@ -158,7 +316,46 @@ static int character_execute(const char *request, char *result, size_t capacity,
         }
     }
 
+    if (action == 6 && arg1 == 1) {
+        void *dm = charac_data_manager();
+        void *item;
+        if (!dm) return snprintf(result, capacity, "not-ready\n");
+        item = charac_find_item(dm, (int)arg2);
+        if (!item || !charac_is_stackable(item)
+            || *((const unsigned char *)item + CHARAC_STACKABLE_HAS_STAT_DURATION_OFFSET) != 1
+            || !charac_is_exp_affect(item)) {
+            return snprintf(result, capacity, "invalid-buff %u\n", arg2);
+        }
+    }
+
     if (!apply) return snprintf(result, capacity, "ready\n");
+
+    if (action == 6) {
+        if (arg1 == 1) {
+            void *dm = charac_data_manager();
+            unsigned int now_sec = charac_get_cur_sec((void *)(uintptr_t)CHARAC_SYSTEM_TIME_ADDR);
+            charac_clear_useless_effect(user, now_sec);
+            /* The carrier exp item keeps the effect alive in the item list; its ratio is then overridden. */
+            charac_attach_effect(user, dm, arg2, arg3, now_sec);
+            charac_set_exp_affect(user, 1, (float)arg4 / 1000.0f);
+            charac_update_effect_item_info(user, now_sec);
+            charac_send_effect_item_info(user, now_sec);
+            return snprintf(result, capacity, "custom-exp %u\n", arg4);
+        }
+        {
+            int current = charac_get_luck(user);
+            int floor = (int)arg2;
+            if (current < floor) {
+                charac_enable_save_stat(user);
+                charac_set_luck(user, floor);
+            }
+            if (arg3) {
+                charac_register_luck_buff(account, character, floor, current < floor ? current : floor,
+                                          (unsigned long)time(NULL) + arg3);
+            }
+            return snprintf(result, capacity, "custom-luck %d\n", charac_get_luck(user));
+        }
+    }
 
     if (action == 0) {
         int target_level = (int)arg1;
@@ -248,7 +445,7 @@ static int character_execute(const char *request, char *result, size_t capacity,
         int gained;
         if (!inven) return snprintf(result, capacity, "not-ready\n");
         gained = charac_gain_money(inven, (int)arg1, 16, 1, 0);
-        charac_send_item_list(user, 1, 3, 0);
+        charac_send_item_list(user, 1, 0, 0);
         return snprintf(result, capacity, "gold %d\n", gained);
     }
 
@@ -287,6 +484,7 @@ static void process_character_requests(void) {
     struct dirent *entry;
     int processed = 0;
     if (!charac_supported()) return;
+    charac_custom_tick();
     if (snprintf(directory, sizeof(directory), "%s/characters", mail_dir) >= (int)sizeof(directory)) return;
     mkdir(directory, 0700);
     {

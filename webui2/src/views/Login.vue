@@ -43,7 +43,7 @@ const login = () => {
           </a-input>
         </a-form-item>
         <a-form-item field="password">
-          <a-input-password placeholder="请输入密码" allow-clear v-model="form.password">
+          <a-input-password placeholder="请输入密码" allow-clear v-model="form.password" @press-enter="login">
             <template #prefix>
               <icon-lock />
             </template>
@@ -76,12 +76,13 @@ const login = () => {
   background-size: cover;
 
   .login-box {
-    width: 340px;
-    padding: 40px;
-    background: rgba(255, 255, 255, 0.6);
-    border-radius: 8px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    backdrop-filter: blur(10px);
+    width: 360px;
+    padding: 36px 34px;
+    background: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    border-radius: 16px;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+    backdrop-filter: blur(16px);
 
     .login-box-header {
       text-align: center;

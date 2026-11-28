@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.Security;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -43,6 +45,11 @@ public class ChannelService {
     @Value("${dnf.channels.sync-types:true}")
     private boolean syncTypes = true;
     private final Map<Integer, String> errors = new HashMap<>();
+    private final ExecutorService asyncRestartExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "channel-async-restart");
+        t.setDaemon(true);
+        return t;
+    });
     private final Set<Integer> pendingSharedAddress = new HashSet<>();
     private String defaultAddressError;
     private String observedDefaultIp;
@@ -211,14 +218,18 @@ public class ChannelService {
     }
 
     public synchronized Map<String, Object> installPvfAndRestart(Installation installation) throws Exception {
-        return installAndRestart(installation);
+        return installAndRestart(installation, true);
     }
 
     public synchronized Map<String, Object> installKeyAndRestart(Installation installation) throws Exception {
-        return installAndRestart(installation);
+        return installAndRestart(installation, false);
     }
 
-    private Map<String, Object> installAndRestart(Installation installation) throws Exception {
+    public synchronized Map<String, Object> installServerBinaryAndRestart(Installation installation) throws Exception {
+        return installAndRestart(installation, false);
+    }
+
+    private Map<String, Object> installAndRestart(Installation installation, boolean asyncRestart) throws Exception {
         requireAvailable();
         String status = run(true, "status");
         Pattern game = Pattern.compile("(?m)^\\s*(dnf_channel:game_" + Pattern.quote(groupName()) +
@@ -235,6 +246,21 @@ public class ChannelService {
 
         // Do not change any files until Supervisor has been checked and a restart plan exists.
         installation.install();
+        if (asyncRestart) {
+            if (!running.isEmpty()) {
+                final List<String> targets = new ArrayList<>(running);
+                asyncRestartExecutor.submit(() -> restartProcessesAsync(targets));
+            }
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("restarted", running);
+            result.put("failed", Collections.emptyList());
+            result.put("runningCount", running.size());
+            result.put("restarting", !running.isEmpty());
+            result.put("message", running.isEmpty()
+                    ? "PVF 已保存并应用（当前无运行中的游戏频道）"
+                    : "PVF 已保存并应用，正在后台异步重启并校验 " + running.size() + " 个游戏频道");
+            return result;
+        }
         List<String> restarted = new ArrayList<>();
         List<Map<String, String>> failed = new ArrayList<>();
         for (String process : running) {
@@ -254,6 +280,44 @@ public class ChannelService {
         result.put("failed", failed);
         result.put("runningCount", running.size());
         return result;
+    }
+
+    private void restartProcessesAsync(List<String> processes) {
+        for (String process : processes) {
+            try {
+                run(false, "restart", process);
+                LOG.info("异步重启游戏频道进程 {} 已触发", process);
+            } catch (Exception e) {
+                LOG.warn("异步重启游戏频道进程 {} 失败", process, e);
+            }
+        }
+        // 异步校验重启中的频道状态，避免阻塞保存接口
+        for (int attempt = 0; attempt < 6; attempt++) {
+            try {
+                Thread.sleep(2000L);
+                String status = run(true, "status");
+                boolean allRunning = true;
+                for (String process : processes) {
+                    if (!status.contains(process + " ") && !status.contains(process + "\t")) {
+                        continue;
+                    }
+                    Pattern p = Pattern.compile("(?m)^\\s*" + Pattern.quote(process) + "\\s+RUNNING\\b");
+                    if (!p.matcher(status).find()) {
+                        allRunning = false;
+                        break;
+                    }
+                }
+                if (allRunning) {
+                    LOG.info("后台校验频道进程已进入 RUNNING 状态: {}", processes);
+                    break;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                LOG.debug("异步校验频道状态异常: {}", e.getMessage());
+            }
+        }
     }
 
     public synchronized Map<String, Object> saveDefaultAddress(DefaultAddressSettings request) throws Exception {

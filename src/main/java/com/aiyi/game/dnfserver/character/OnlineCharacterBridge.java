@@ -28,6 +28,74 @@ public class OnlineCharacterBridge {
         return bridge.isAccountOnline(character);
     }
 
+    public boolean isAccountOnline(long accountId) {
+        return bridge.isAccountIdOnline(accountId);
+    }
+
+    /**
+     * Maps member_punish_info.punish_type to CUser::SetTradePunishType bitmask (verified in df_game_r).
+     */
+    public static int punishMaskForType(int punishType) {
+        switch (punishType) {
+            case 4:
+                return 0x08;
+            case 11:
+                return 0x01;
+            case 12:
+                return 0x04;
+            case 13:
+                return 0x20;
+            case 14:
+                return 0x02;
+            case 103:
+                return 0x80;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * Clears in-memory trade/protection punish flags for an online account (best-effort; returns sync status).
+     */
+    public String clearOnlinePunish(long accountId) {
+        if (!bridge.isAccountIdOnline(accountId)) {
+            return "offline";
+        }
+        try {
+            return bridge.requestAccount(accountId, "5 0 0", NOT_READY_MESSAGE);
+        } catch (IllegalArgumentException e) {
+            return "not-ready";
+        }
+    }
+
+    /**
+     * Applies trade/protection punish bitmask in-memory for an online account (best-effort; returns sync status).
+     */
+    public String applyOnlinePunishMask(long accountId, int mask) {
+        if (mask <= 0 || !bridge.isAccountIdOnline(accountId)) {
+            return mask <= 0 ? "skipped" : "offline";
+        }
+        try {
+            return bridge.requestAccount(accountId, "5 1 " + mask, NOT_READY_MESSAGE);
+        } catch (IllegalArgumentException e) {
+            return "not-ready";
+        }
+    }
+
+    /**
+     * Disconnects an online account immediately (used when applying account ban).
+     */
+    public String kickOnlineAccount(long accountId) {
+        if (!bridge.isAccountIdOnline(accountId)) {
+            return "offline";
+        }
+        try {
+            return bridge.requestAccount(accountId, "5 2 46", NOT_READY_MESSAGE);
+        } catch (IllegalArgumentException e) {
+            return "not-ready";
+        }
+    }
+
     /**
      * Updates an online character's level and experience in game memory.
      *
@@ -143,6 +211,54 @@ public class OnlineCharacterBridge {
             return Integer.parseInt(result.substring("buffed ".length()).trim());
         } catch (NumberFormatException e) {
             return buffs.size();
+        }
+    }
+
+    /**
+     * Server-side custom exp multiplier. A PVF exp carrier item keeps the effect alive in the game's own
+     * item list; the game then reads the overridden bonus ratio when computing dungeon clear experience.
+     *
+     * @param bonusPermille bonus over the base exp in permille (multiplier 3.0 = bonus 2000)
+     */
+    public void applyCustomExpBuff(CharacInfo character, int carrierItemId, int durationSeconds, int bonusPermille) {
+        requireOnlineForBuff(character);
+        String result = bridge.request(character, "6 1 " + carrierItemId + " " + durationSeconds + " " + bonusPermille,
+                NOT_READY_MESSAGE);
+        checkCustomResult(result, "custom-exp ", "自定义经验倍率");
+    }
+
+    /**
+     * Server-side drop quality buff: keeps the luck point (rare/unique item chance multiplier) at or above a floor.
+     *
+     * @return the luck point value after the buff was applied
+     */
+    public int applyCustomLuckBuff(CharacInfo character, int luckFloor, int durationSeconds) {
+        requireOnlineForBuff(character);
+        String result = bridge.request(character, "6 2 " + luckFloor + " " + durationSeconds + " 0", NOT_READY_MESSAGE);
+        checkCustomResult(result, "custom-luck ", "自定义掉落品质");
+        try {
+            return Integer.parseInt(result.substring("custom-luck ".length()).trim());
+        } catch (NumberFormatException e) {
+            return luckFloor;
+        }
+    }
+
+    private void requireOnlineForBuff(CharacInfo character) {
+        if (!bridge.isAccountOnline(character)) {
+            throw new IllegalArgumentException("角色当前不在线，附加 Buff 要求角色必须在线");
+        }
+    }
+
+    private void checkCustomResult(String result, String successPrefix, String name) {
+        if ("other-character".equals(result)) {
+            throw new IllegalArgumentException("当前账号在线的并非该角色，请先切换至目标角色后再附加 Buff");
+        }
+        ensureSceneReady(result, "附加" + name);
+        if (result != null && result.startsWith("invalid-buff ")) {
+            throw new IllegalArgumentException("游戏服务不支持作为经验倍率载体的道具：" + result.substring("invalid-buff ".length()));
+        }
+        if (result == null || !result.startsWith(successPrefix)) {
+            throw new IllegalArgumentException("游戏在线 Buff 组件返回了未确认结果: " + result);
         }
     }
 

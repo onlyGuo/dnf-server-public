@@ -157,6 +157,44 @@ public class ImagePackStorage {
         }
     }
 
+    public List<String> listImgPaths(String keyword, String prefix, int limit) {
+        return active.get().listPaths(keyword, prefix, limit);
+    }
+
+    public void streamZip(OutputStream out) throws IOException {
+        Path root = imagePackRoot();
+        if (!Files.isDirectory(root)) {
+            throw new IOException("ImagePacks2 目录不存在");
+        }
+        Path realRoot = root.toRealPath();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(out)) {
+            zos.setLevel(java.util.zip.Deflater.BEST_SPEED);
+            Files.walkFileTree(realRoot, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!dir.equals(realRoot) && isInternalDirectory(realRoot.relativize(dir))) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    if (Files.isRegularFile(file)) {
+                        String entryName = "ImagePacks2/" + realRoot.relativize(file).toString().replace('\\', '/');
+                        java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(entryName);
+                        entry.setSize(attrs.size());
+                        zos.putNextEntry(entry);
+                        Files.copy(file, zos);
+                        zos.closeEntry();
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            zos.finish();
+        }
+    }
+
     /** Only our own transient directories are excluded from the ImagePacks2 index. */
     static boolean isInternalDirectory(Path relative) {
         if (relative.getNameCount() == 0) return false;

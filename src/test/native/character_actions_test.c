@@ -16,10 +16,19 @@ static int last_noti_target, last_noti_type;
 static unsigned char stack_item_buf[0x300];
 static unsigned char nonstack_item_buf[0x100];
 static int added_items[16][2];
-static int added_count, updated_lists, last_gold_added, last_gold_space;
+static int added_count, updated_lists, last_gold_added, last_gold_space = -1;
 static struct charac_effect_entry effect_entries[16];
 static struct charac_effect_vec effect_vec = { effect_entries, effect_entries };
 static int clear_effect_calls, update_effect_calls, send_effect_calls, special_effect_calls;
+static int trade_punish_type, trade_punish_over30 = 1, punish_cancel_packets, kick_calls, last_kick_sig;
+static int exp_affect_ok = 1, exp_affect_flag, exp_affect_calls, luck_point = 5045, luck_save_calls;
+static float exp_affect_ratio;
+
+static unsigned char is_exp_affect_stub(void *item) { return (item == stack_item_buf && exp_affect_ok) ? 1 : 0; }
+static void set_exp_affect_stub(void *user, int flag, float ratio) { (void)user; exp_affect_flag = flag; exp_affect_ratio = ratio; exp_affect_calls++; }
+static int get_luck_stub(void *user) { (void)user; return luck_point; }
+static void set_luck_stub(void *user, int value) { (void)user; luck_point = value; }
+static void enable_save_stub(void *user) { (void)user; luck_save_calls++; }
 
 static void *find_item_stub(void *dm, int id) {
     (void)dm;
@@ -40,7 +49,7 @@ static int add_item_stub(void *user, int item_id, int count, int reason, int *sp
 static int send_item_list_stub(void *user, int target, int space, int slot) {
     (void)user; (void)target; (void)slot;
     updated_lists++;
-    if (space == 3) last_gold_space = space;
+    if (slot == 0 && target == 1 && space == 0) last_gold_space = space;
     return 1;
 }
 static void *inven_w_stub(void *user) { (void)user; return pvp_buf; }
@@ -64,6 +73,15 @@ static void clear_effect_stub(void *user, unsigned int sec) { (void)user; (void)
 static void update_effect_stub(void *user, unsigned int sec) { (void)user; (void)sec; update_effect_calls++; }
 static void special_effect_stub(void *user, unsigned int id) { (void)user; (void)id; special_effect_calls++; }
 static unsigned char send_effect_stub(void *user, unsigned int sec) { (void)user; (void)sec; send_effect_calls++; return 1; }
+
+static void pheader_stub(void *packet, int type, int id) { (void)packet; if (type == 0 && id == 0x13f) punish_cancel_packets++; }
+static void pshort_stub(void *packet, int v) { (void)packet; (void)v; }
+static void pfinalize_stub(void *packet, int v) { (void)packet; (void)v; }
+static void set_punish_stub(void *user, int mask) { (void)user; trade_punish_type |= mask; }
+static void del_punish_stub(void *user, int mask) { (void)user; trade_punish_type &= ~mask; }
+static int get_punish_stub(void *user) { (void)user; return trade_punish_type; }
+static void set_over30_stub(void *user, int flag) { (void)user; trade_punish_over30 = flag; }
+static void disconn_stub(void *user, int sig, int flag, int param) { (void)user; (void)flag; (void)param; kick_calls++; last_kick_sig = sig; }
 
 static void *mgr_stub(void) { return &user_state; }
 static void *usr_stub(void *manager, unsigned int account) { (void)manager; return account == 2 ? &user_state : NULL; }
@@ -109,6 +127,12 @@ int main(void) {
     charac_process_effect_item = process_effect_stub; charac_effect_item_list = effect_list_stub;
     charac_clear_useless_effect = clear_effect_stub; charac_update_effect_item_info = update_effect_stub;
     charac_process_special_effect = special_effect_stub; charac_send_effect_item_info = send_effect_stub;
+    charac_packet_header = pheader_stub; charac_packet_short = pshort_stub; charac_packet_finalize = pfinalize_stub;
+    charac_set_trade_punish_type = set_punish_stub; charac_del_trade_punish_type = del_punish_stub;
+    charac_get_trade_punish_type = get_punish_stub; charac_set_trade_punish_over30 = set_over30_stub;
+    charac_disconn_sig = disconn_stub;
+    charac_is_exp_affect = is_exp_affect_stub; charac_set_exp_affect = set_exp_affect_stub;
+    charac_get_luck = get_luck_stub; charac_set_luck = set_luck_stub; charac_enable_save_stat = enable_save_stub;
 
     snprintf(request, sizeof(request), "3 2 1 %lu 0 70 320829378\n", expiry);
     assert(character_execute(request, result, sizeof(result), 0) > 0 && strcmp(result, "ready\n") == 0);
@@ -131,7 +155,7 @@ int main(void) {
 
     snprintf(request, sizeof(request), "3 2 1 %lu 3 30000 0\n", expiry);
     assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "gold 30000\n") == 0);
-    assert(last_gold_added == 30000 && last_gold_space == 3);
+    assert(last_gold_added == 30000 && last_gold_space == 0);
 
     snprintf(request, sizeof(request), "3 2 1 %lu 4 2 2600561 1800 7377 3600\n", expiry);
     assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "buffed 2\n") == 0);
@@ -143,7 +167,60 @@ int main(void) {
     snprintf(request, sizeof(request), "3 2 1 %lu 4 1 50001 60\n", expiry);
     assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "invalid-buff 50001\n") == 0);
 
+    /* Custom exp buff: carrier item is kept in the effect list while the ratio is overridden. */
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 1 7377 3600 4000\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 0) > 0 && strcmp(result, "ready\n") == 0);
+    assert(exp_affect_calls == 0);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "custom-exp 4000\n") == 0);
+    assert(exp_affect_calls == 1 && exp_affect_flag == 1 && exp_affect_ratio > 3.99f && exp_affect_ratio < 4.01f);
+    assert(effect_vec.end - effect_vec.begin == 2 && effect_entries[1].item_id == 7377 && effect_entries[1].end_time == 1003600U);
+    assert(special_effect_calls == 3 && update_effect_calls == 2 && send_effect_calls == 2);
+    exp_affect_ok = 0;
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 1 7377 3600 4000\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "invalid-buff 7377\n") == 0);
+    exp_affect_ok = 1;
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 1 7377 3600 50\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) == -1);
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 1 7377 0 4000\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) == -1);
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 3 1 1 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) == -1);
+
+    /* Custom luck buff: floor is applied, maintained after deductions and the original restored on expiry. */
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 2 25000 1800 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "custom-luck 25000\n") == 0);
+    assert(luck_point == 25000 && luck_save_calls == 1 && charac_luck_count == 1 && charac_luck_buffs[0].original == 5045);
+    luck_point = 18000;
+    charac_luck_last_tick = 0;
+    charac_custom_tick();
+    assert(luck_point == 25000 && luck_save_calls == 2);
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 2 30000 600 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "custom-luck 30000\n") == 0);
+    assert(charac_luck_count == 1 && charac_luck_buffs[0].floor == 30000 && charac_luck_buffs[0].original == 5045);
+    charac_luck_buffs[0].expires = (unsigned long)time(NULL) - 1;
+    charac_luck_last_tick = 0;
+    charac_custom_tick();
+    assert(luck_point == 5045 && charac_luck_count == 0);
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 2 100000 60 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) == -1);
+    snprintf(request, sizeof(request), "3 2 1 %lu 6 2 7000 0 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "custom-luck 7000\n") == 0);
+    assert(charac_luck_count == 0 && luck_point == 7000);
+    luck_point = 5045;
+
+    user_state = 2;
+    snprintf(request, sizeof(request), "3 2 0 %lu 5 1 33\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "punish-set 33\n") == 0);
+    assert(trade_punish_type == 33);
+    snprintf(request, sizeof(request), "3 2 0 %lu 5 0 0\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "punish-cleared 33\n") == 0);
+    assert(trade_punish_type == 0 && trade_punish_over30 == 0 && punish_cancel_packets == 1);
+    snprintf(request, sizeof(request), "3 2 0 %lu 5 2 46\n", expiry);
+    assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "kicked\n") == 0);
+    assert(kick_calls == 1 && last_kick_sig == 46);
+
     user_state = 1;
+    snprintf(request, sizeof(request), "3 2 1 %lu 4 1 50001 60\n", expiry);
     assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "not-ready\n") == 0);
     snprintf(request, sizeof(request), "3 2 9 %lu 1 12 315001\n", expiry);
     assert(character_execute(request, result, sizeof(result), 1) > 0 && strcmp(result, "other-character\n") == 0);

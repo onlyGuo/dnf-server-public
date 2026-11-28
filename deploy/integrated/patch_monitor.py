@@ -17,6 +17,11 @@ SAFE_QUERY, SAFE_PARSE = NEW.split('\n')
 def patch(path):
     with open(path) as stream:
         text = stream.read()
+    if '# DNF_WEB_DEFAULT_ADDRESS_WRAPPER' in text:
+        backup = path + '.before-web-default'
+        if os.path.isfile(backup):
+            patch(backup)
+        return
     if NEW in text:
         return
     if text.count(SAFE_QUERY) == 1 and text.count(SAFE_PARSE) == 1:

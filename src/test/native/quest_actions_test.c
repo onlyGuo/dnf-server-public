@@ -12,6 +12,7 @@ static int saves, packets, stage, strict_pkt = 1;
 static unsigned char quest_obj_epic[256], quest_obj_common[256], quest_obj_daily[256];
 static unsigned char cleared_flags[1000];
 static int user_state = 3, clear_list_sent, quest_info_sent, on_clear_calls;
+static int giveup_calls, reward_calls, debug_qp_added, debug_piece_added, qp_sent, piece_sent, debug_pkt_sent;
 
 static void *manager_stub(void) { return state; }
 static void *user_stub(void *manager, unsigned int account) { assert(manager == state); return account == 2 ? state : NULL; }
@@ -19,7 +20,11 @@ static unsigned int character_stub(void *user) { assert(user == state); return 1
 static void *read_stub(void *user) { assert(user == state); return state; }
 static void *write_stub(void *user) { saves++; return read_stub(user); }
 static void init_stub(void *packet) { (void)packet; stage = 1; }
-static void header_stub(void *packet, int type, int id) { (void)packet; if (strict_pkt) assert(stage++ == 1 && type == 1 && id == 35); }
+static void header_stub(void *packet, int type, int id) {
+    (void)packet;
+    if (type == 1 && id == 0x1c9) debug_pkt_sent++;
+    if (strict_pkt) assert(stage++ == 1 && type == 1 && id == 35);
+}
 static void byte_stub(void *packet, int value) { (void)packet; if (strict_pkt) assert(stage++ == 2 && value == 1); }
 static void short_stub(void *packet, int value) { (void)packet; if (strict_pkt) assert(stage++ == 3 && value == 101); }
 static void int_stub(void *packet, int value) { (void)packet; if (strict_pkt) assert(stage++ == 4 && value == 0); }
@@ -49,15 +54,34 @@ static void qaction_stub(void *user, int op, int qid, int sel, int mult) {
             int *ids = (int *)((char *)state + QUEST_IDS_OFFSET);
             if (ids[i] == 0) { ids[i] = qid; ((int *)((char *)state + QUEST_TRIGGERS_OFFSET))[i] = 1; break; }
         }
-    } else if (op == 0x24 && qid == 7) {
+    } else if (op == 0x22) {
+        giveup_calls++;
         for (int i = 0; i < QUEST_SLOTS; i++) {
             int *ids = (int *)((char *)state + QUEST_IDS_OFFSET);
-            if (ids[i] == qid) { ids[i] = 0; ((int *)((char *)state + QUEST_TRIGGERS_OFFSET))[i] = 0; }
+            if (ids[i] == qid) {
+                assert(((int *)((char *)state + QUEST_TRIGGERS_OFFSET))[i] != 0);
+                ids[i] = 0;
+                ((int *)((char *)state + QUEST_TRIGGERS_OFFSET))[i] = 0;
+            }
         }
-        cleared_flags[7] = 1;
+    } else if (op == 0x24) {
+        assert(0 && "quest_action(0x24) must not be called in auto-clean");
     }
-    /* qid == 8 simulates quest_reward declining so finish_quest fallback runs. */
 }
+static int qreward_stub(void *user, int qid, int sel, int mult) {
+    (void)user; (void)sel; (void)mult;
+    reward_calls++;
+    return qid == 7 ? 0 : 0x16;
+}
+static int qset_cleared_stub(void *clear_obj, unsigned int qid) {
+    assert(clear_obj == (char *)state + 4);
+    if (qid < 1000) cleared_flags[qid] = 1;
+    return 1;
+}
+static void qinc_qp_stub(void *user, int qp, int qid, int notify) { (void)user; (void)qid; assert(notify == 1); debug_qp_added += qp; }
+static void qinc_piece_stub(void *user, int piece, int qid, int notify) { (void)user; (void)qid; assert(notify == 1); debug_piece_added += piece; }
+static void qsend_qp_stub(void *user) { (void)user; qp_sent++; }
+static void qsend_piece_stub(void *user) { (void)user; piece_sent++; }
 static int qfinish_stub(void *quests, int qid) {
     for (int i = 0; i < QUEST_SLOTS; i++) {
         int *ids = (int *)((char *)quests + QUEST_IDS_OFFSET);
@@ -75,6 +99,8 @@ int main(void) {
     unsigned long expiry = (unsigned long)time(NULL) + 30;
     int length, i;
     *(int *)(quest_obj_epic + QUEST_GRADE_OFFSET) = QUEST_GRADE_EPIC;
+    *(short *)(quest_obj_epic + QUEST_QP_OFFSET) = 5;
+    *(short *)(quest_obj_epic + QUEST_PIECE_OFFSET) = 2;
     *(int *)(quest_obj_common + QUEST_GRADE_OFFSET) = QUEST_GRADE_COMMON_UNIQUE;
     *(int *)(quest_obj_daily + QUEST_GRADE_OFFSET) = 8;
 
@@ -88,6 +114,9 @@ int main(void) {
     quest_check_acceptable = acceptable_stub; quest_action_fn = qaction_stub;
     quest_finish_fn = qfinish_stub; quest_on_clear_fn = on_clear_stub;
     quest_send_clear_list = send_clear_list_stub; quest_get_quest_info = get_qinfo_stub;
+    quest_reward_fn = qreward_stub; quest_set_cleared_fn = qset_cleared_stub;
+    quest_inc_qp_fn = qinc_qp_stub; quest_inc_piece_fn = qinc_piece_stub;
+    quest_send_qp_fn = qsend_qp_stub; quest_send_piece_fn = qsend_piece_stub;
 
     state[QUEST_IDS_OFFSET / 4] = 101; state[QUEST_TRIGGERS_OFFSET / 4] = 5;
     snprintf(request, sizeof(request), "3 2 1 %lu 0 0\n", expiry);
@@ -127,11 +156,13 @@ int main(void) {
     assert(quest_execute(request, result, sizeof(result), 1) > 0);
     assert(strcmp(result, "accepted 2 7 8\n") == 0);
 
-    /* Action 4: complete + clear (7 via quest_action 0x24, 8 via finish_quest fallback). */
+    /* Action 4: complete + clear (7 via quest_reward directly, 8 via giveup 0x22 + setClearedQuest fallback). */
     snprintf(request, sizeof(request), "3 2 1 %lu 4 2 7 8\n", expiry);
     assert(quest_execute(request, result, sizeof(result), 1) > 0);
     assert(strcmp(result, "cleared 2 7 8\n") == 0);
-    assert(cleared_flags[7] == 1 && cleared_flags[8] == 1 && on_clear_calls == 1);
+    assert(reward_calls == 2 && giveup_calls == 1 && on_clear_calls == 2);
+    assert(cleared_flags[7] == 1 && cleared_flags[8] == 1);
+    assert(debug_qp_added == 5 && debug_piece_added == 2 && qp_sent == 1 && piece_sent == 1 && debug_pkt_sent == 1);
     assert(clear_list_sent == 1 && quest_info_sent == 1);
     return 0;
 }

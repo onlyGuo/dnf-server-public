@@ -130,6 +130,22 @@ public class CharacInfoController {
     }
 
     /**
+     * 获取服务端自定义 Buff 类型（经验倍率、掉落品质）
+     */
+    @GetMapping("buffs/custom")
+    public Map<String, Object> listCustomBuffs() {
+        return characterBuffService.listCustomBuffTypes();
+    }
+
+    /**
+     * 为在线角色附加自定义 Buff（不依赖 PVF 消耗品）
+     */
+    @PostMapping("{characId}/buffs/custom")
+    public Map<String, Object> applyCustomBuffs(@PathVariable Long characId, @RequestBody CustomBuffPayload body) {
+        return characterBuffService.applyCustomBuffs(characId, body == null ? null : body.getBuffs());
+    }
+
+    /**
      * 启动在线角色普通/主线任务自动清理
      */
     @PostMapping("{characId}/quests/auto-clean/start")
@@ -151,6 +167,18 @@ public class CharacInfoController {
     @PostMapping("{characId}/quests/auto-clean/{jobId}/cancel")
     public Map<String, Object> cancelAutoClean(@PathVariable Long characId, @PathVariable String jobId) {
         return questAutoCleanService.cancel(characId, jobId);
+    }
+
+    public static class CustomBuffPayload {
+        private List<CharacterBuffService.CustomBuffApplication> buffs;
+
+        public List<CharacterBuffService.CustomBuffApplication> getBuffs() {
+            return buffs;
+        }
+
+        public void setBuffs(List<CharacterBuffService.CustomBuffApplication> buffs) {
+            this.buffs = buffs;
+        }
     }
 
     public static class BuffApplyPayload {

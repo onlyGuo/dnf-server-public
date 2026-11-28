@@ -165,6 +165,118 @@ public class CharacterBuffAndDeliveryTest {
         verify(mockBridge).applyBuffs(eq(character), anyList());
     }
 
+    @Test
+    public void customBuffsUseServerSideActionsAndValidateInput() throws Exception {
+        jdbc.update("UPDATE taiwan_login.login_account_3 SET login_status = 0");
+        try {
+            bridge.applyCustomExpBuff(character, 7377, 3600, 2000);
+            fail("offline custom buff must fail");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("不在线"));
+        }
+
+        jdbc.update("UPDATE taiwan_login.login_account_3 SET login_status = 1");
+        Files.write(directory.resolve("ready-1"), new byte[0]);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<?> responder = executor.submit(() -> {
+            try {
+                Path req1 = waitForRequest();
+                String[] p1 = new String(Files.readAllBytes(req1), StandardCharsets.US_ASCII).trim().split(" ");
+                assertEquals("6", p1[4]);
+                assertEquals("1", p1[5]);
+                assertEquals("7377", p1[6]);
+                assertEquals("3600", p1[7]);
+                assertEquals("2000", p1[8]);
+                Files.delete(req1);
+                Files.write(directory.resolve(req1.getFileName().toString().replace(".req", ".done")),
+                        "custom-exp 2000\n".getBytes(StandardCharsets.US_ASCII));
+
+                Path req2 = waitForRequest();
+                String[] p2 = new String(Files.readAllBytes(req2), StandardCharsets.US_ASCII).trim().split(" ");
+                assertEquals("6", p2[4]);
+                assertEquals("2", p2[5]);
+                assertEquals("25000", p2[6]);
+                assertEquals("1800", p2[7]);
+                assertEquals("0", p2[8]);
+                Files.delete(req2);
+                Files.write(directory.resolve(req2.getFileName().toString().replace(".req", ".done")),
+                        "custom-luck 25000\n".getBytes(StandardCharsets.US_ASCII));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        try {
+            bridge.applyCustomExpBuff(character, 7377, 3600, 2000);
+            assertEquals(25000, bridge.applyCustomLuckBuff(character, 25000, 1800));
+            responder.get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        PvfManager pvfManager = mock(PvfManager.class);
+        Pvf pvf = mock(Pvf.class);
+        when(pvfManager.getPvf()).thenReturn(pvf);
+        when(pvf.getScript("stackable/stackable.lst")).thenReturn(new JSONObject("{\"7377\":\"potion/exp.stk\"}"));
+        when(pvf.getScript("stackable/potion/exp.stk")).thenReturn(new JSONObject(
+                "{\"[name]\":[\"遠古精靈的秘藥\"],\"[effect maintenance]\":[1,1,1,0],\"[exp bonus rate]\":[1],"
+                        + "\"[stat change duration]\":[7200000,\"myself\"]}"));
+        when(pvf.getScriptSource("etc/serverparameter.etc")).thenReturn(
+                "[luck point]\n    0\t1499\t3000\t1500\t4999\t7000\t5000\t6499\t10000\t6500\t8499\t15000\t8500\t14999\t20000"
+                        + "\t15000\t24999\t30000\t25000\t99999\t40000\t100000\t999999\t800000\n[/luck point]\n");
+        OwnershipService ownership = mock(OwnershipService.class);
+        when(ownership.requireCharacter(1L)).thenReturn(character);
+        OnlineCharacterBridge mockBridge = mock(OnlineCharacterBridge.class);
+        when(mockBridge.applyCustomLuckBuff(eq(character), eq(25000), eq(1800))).thenReturn(25000);
+        CharacterBuffService service = new CharacterBuffService(pvfManager, ownership, mockBridge);
+
+        Map<String, Object> catalog = service.listCustomBuffTypes();
+        List<?> types = (List<?>) catalog.get("types");
+        assertEquals(2, types.size());
+        Map<?, ?> luckType = (Map<?, ?>) types.get(1);
+        List<?> tiers = (List<?>) luckType.get("tiers");
+        assertEquals(7, tiers.size());
+        assertEquals(4.0, ((CharacterBuffService.LuckTier) tiers.get(6)).getMultiplier(), 0.0001);
+        assertEquals(25000, ((CharacterBuffService.LuckTier) tiers.get(6)).getMin());
+        assertEquals(99999, ((CharacterBuffService.LuckTier) tiers.get(6)).getMax());
+        assertTrue(String.valueOf(catalog.get("unsupported")).contains("PVF"));
+
+        CharacterBuffService.CustomBuffApplication exp = new CharacterBuffService.CustomBuffApplication();
+        exp.setType("exp");
+        exp.setMultiplier(3.0);
+        exp.setDurationSeconds(3600);
+        CharacterBuffService.CustomBuffApplication luck = new CharacterBuffService.CustomBuffApplication();
+        luck.setType("LUCK");
+        luck.setLuckPoint(25000);
+        luck.setDurationSeconds(1800);
+        Map<String, Object> applied = service.applyCustomBuffs(1L, Arrays.asList(exp, luck));
+        assertEquals(2, applied.get("appliedCount"));
+        verify(mockBridge).applyCustomExpBuff(eq(character), eq(7377), eq(3600), eq(2000));
+        verify(mockBridge).applyCustomLuckBuff(eq(character), eq(25000), eq(1800));
+
+        exp.setMultiplier(80.0);
+        try {
+            service.applyCustomBuffs(1L, Collections.singletonList(exp));
+            fail("multiplier above the cap must be rejected");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("经验倍率"));
+        }
+        luck.setLuckPoint(100000);
+        try {
+            service.applyCustomBuffs(1L, Collections.singletonList(luck));
+            fail("luck point above the cap must be rejected");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("幸运点"));
+        }
+        CharacterBuffService.CustomBuffApplication unknown = new CharacterBuffService.CustomBuffApplication();
+        unknown.setType("SPEED");
+        try {
+            service.applyCustomBuffs(1L, Collections.singletonList(unknown));
+            fail("unsupported custom buff type must be rejected");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("SPEED"));
+        }
+    }
+
     private Path waitForRequest() throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {

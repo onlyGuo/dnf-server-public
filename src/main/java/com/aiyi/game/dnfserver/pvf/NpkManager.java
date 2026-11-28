@@ -75,6 +75,17 @@ public class NpkManager {
         }
     }
 
+    public int getFrameCount(String path) {
+        if (path == null || path.isEmpty()) return 0;
+        try {
+            NpkImg img = imagePackStorage.loadImg(path);
+            NpkTexture[] textures = img == null ? null : img.getTextures();
+            return textures == null ? 0 : textures.length;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     private NpkTexture getTexture(String path, int index) {
         if (path == null || index < 0) return null;
         try {

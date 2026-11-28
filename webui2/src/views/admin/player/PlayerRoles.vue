@@ -4,11 +4,42 @@ import {Message, Modal} from "@arco-design/web-vue";
 import Request from "../../../api/Request";
 import ItemPicker from "../../../components/ItemPicker.vue";
 import InventoryManager from './InventoryManager.vue';
+import {SanctionApi, type AccountSanctionSummary} from "../../../api/sanction";
+import SanctionModal from "../../../components/SanctionModal.vue";
 
 const loading = ref(false);
 const inventoryVisible = ref(false);
 const inventoryCharacter = ref<any>(null);
 const openInventory = (character: any) => { inventoryCharacter.value = character; inventoryVisible.value = true; };
+
+const sanctionMap = ref<Record<number, AccountSanctionSummary>>({});
+const sanctionTarget = ref<{ visible: boolean; mId?: number; accountname?: string; characNo?: number; characName?: string }>({
+	visible: false,
+});
+
+const openSanctionModal = (record: any) => {
+	sanctionTarget.value = {
+		visible: true,
+		mId: Number(record?.mid || 0),
+		accountname: record?.accountname,
+		characNo: Number(record?.characNo || 0),
+		characName: record?.characName,
+	};
+};
+
+const loadSanctionSummaries = async (list: any[]) => {
+	const mIds = Array.from(new Set((list || []).map((item) => Number(item.mid)).filter((id) => id > 0)));
+	if (!mIds.length) {
+		sanctionMap.value = {};
+		return;
+	}
+	try {
+		const res = await SanctionApi.accountSummary(mIds);
+		sanctionMap.value = res.data || {};
+	} catch {
+		sanctionMap.value = {};
+	}
+};
 
 const searchForm = reactive({
 	pageNum: 1,
@@ -96,6 +127,41 @@ const buffOption = ref({
 	globalDurationSeconds: 1800,
 	selectedIds: [] as number[],
 	durations: {} as Record<number, number>
+});
+
+interface LuckTier {
+	min: number;
+	max: number;
+	multiplier: number;
+}
+
+const buffTab = ref<"pvf" | "custom">("pvf");
+const customBuff = ref({
+	loading: false,
+	loaded: false,
+	unsupported: "",
+	expEnabled: false,
+	expMultiplier: 3,
+	expDuration: 3600,
+	expMin: 1.1,
+	expMax: 50,
+	expPresets: [1.5, 2, 3, 5, 10, 20, 50] as number[],
+	expDesc: "",
+	carrierItemId: 0,
+	luckEnabled: false,
+	luckPoint: 25000,
+	luckDuration: 3600,
+	luckMin: 1000,
+	luckMax: 99999,
+	luckTiers: [] as LuckTier[],
+	luckDesc: ""
+});
+
+const luckPresetTiers = computed(() => customBuff.value.luckTiers.filter(tier => tier.multiplier > 1));
+const luckMultiplierText = computed(() => {
+	const point = Number(customBuff.value.luckPoint || 0);
+	const tier = customBuff.value.luckTiers.find(t => point >= t.min && point <= t.max);
+	return tier ? `×${tier.multiplier}` : "×1";
 });
 
 const autoCleanOption = ref({
@@ -282,6 +348,7 @@ const search = (resetPage = false) => {
 		if (pageResult.value && typeof (pageResult.value as any).page === "number") {
 			searchForm.pageNum = (pageResult.value as any).page;
 		}
+		loadSanctionSummaries(pageResult.value?.list || []);
 	}).catch((e: any) => {
 		Message.error(e?.message || "查询失败");
 	}).finally(() => {
@@ -421,6 +488,8 @@ const loadBuffCatalog = async () => {
 
 const openBuffModal = async (record: any) => {
 	buffOption.value.open = true;
+	buffTab.value = "pvf";
+	loadCustomBuffTypes();
 	buffOption.value.characNo = record?.characNo ?? 0;
 	buffOption.value.characName = record?.characName ?? "";
 	buffOption.value.selectedIds = [];
@@ -458,6 +527,74 @@ const applyGlobalBuffDuration = (seconds: number) => {
 		buffOption.value.durations[id] = seconds;
 	}
 };
+
+const loadCustomBuffTypes = async () => {
+	if (customBuff.value.loaded) return;
+	customBuff.value.loading = true;
+	try {
+		const res = await Request.get<any>("api/v1/charac/buffs/custom");
+		const data = res.data || {};
+		customBuff.value.unsupported = data.unsupported || "";
+		for (const type of data.types || []) {
+			if (type.type === "EXP") {
+				customBuff.value.expMin = type.min;
+				customBuff.value.expMax = type.max;
+				customBuff.value.expPresets = type.presets || customBuff.value.expPresets;
+				customBuff.value.expMultiplier = type.defaultValue ?? 3;
+				customBuff.value.expDuration = type.defaultDurationSeconds ?? 3600;
+				customBuff.value.expDesc = type.description || "";
+				customBuff.value.carrierItemId = type.carrierItemId || 0;
+			} else if (type.type === "LUCK") {
+				customBuff.value.luckMin = type.min;
+				customBuff.value.luckMax = type.max;
+				customBuff.value.luckTiers = type.tiers || [];
+				customBuff.value.luckPoint = type.defaultValue ?? 25000;
+				customBuff.value.luckDuration = type.defaultDurationSeconds ?? 3600;
+				customBuff.value.luckDesc = type.description || "";
+			}
+		}
+		customBuff.value.loaded = true;
+	} catch (e: any) {
+		Message.error(e?.message || "加载自定义 Buff 类型失败");
+	} finally {
+		customBuff.value.loading = false;
+	}
+};
+
+const submitCustomBuffs = async () => {
+	if (!buffOption.value.characNo) return;
+	const buffs: any[] = [];
+	if (customBuff.value.expEnabled) {
+		buffs.push({
+			type: "EXP",
+			multiplier: Number(customBuff.value.expMultiplier),
+			durationSeconds: Math.max(1, Number(customBuff.value.expDuration || 0))
+		});
+	}
+	if (customBuff.value.luckEnabled) {
+		buffs.push({
+			type: "LUCK",
+			luckPoint: Number(customBuff.value.luckPoint),
+			durationSeconds: Math.max(0, Number(customBuff.value.luckDuration || 0))
+		});
+	}
+	if (buffs.length === 0) {
+		Message.warning("请至少启用一项自定义 Buff");
+		return;
+	}
+	buffOption.value.loading = true;
+	try {
+		const res = await Request.post<any>(`api/v1/charac/${buffOption.value.characNo}/buffs/custom`, { buffs }, { timeout: 30000 });
+		Message.success(`已为在线角色应用 ${res.data?.appliedCount ?? buffs.length} 个自定义 Buff`);
+		buffOption.value.open = false;
+	} catch (e: any) {
+		Message.error(e?.message || "应用自定义 Buff 失败");
+	} finally {
+		buffOption.value.loading = false;
+	}
+};
+
+const onBuffOk = () => (buffTab.value === "custom" ? submitCustomBuffs() : submitBuffs());
 
 const submitBuffs = async () => {
 	if (!buffOption.value.characNo) return;
@@ -741,6 +878,17 @@ onUnmounted(() => {
 						{{ getGrowTypeName(record.job, record.growType) }}
 					</template>
 				</a-table-column>
+				<a-table-column title="制裁状态" :width="130">
+					<template #cell="{ record }">
+						<a-tooltip
+							v-if="sanctionMap[record.mid]?.count"
+							:content="(sanctionMap[record.mid]?.labels || []).join('、') || '账号存在活跃制裁/限制'"
+						>
+							<a-tag color="red">制裁中 ({{ sanctionMap[record.mid]?.count }})</a-tag>
+						</a-tooltip>
+						<a-tag v-else color="green">正常</a-tag>
+					</template>
+				</a-table-column>
 				<a-table-column title="操作" :width="140">
 					<template #cell="{ record }">
 						<a-dropdown>
@@ -756,6 +904,7 @@ onUnmounted(() => {
 								<a-doption @click="openInventory(record)">背包管理</a-doption>
 								<a-doption @click="openSendMail(record)">发送邮件</a-doption>
 								<a-doption @click="overTasks(record.characNo)">完成已接任务</a-doption>
+								<a-doption @click="openSanctionModal(record)">制裁 / 解封</a-doption>
 							</template>
 						</a-dropdown>
 					</template>
@@ -1005,10 +1154,12 @@ onUnmounted(() => {
 			:width="780"
 			:mask-closable="false"
 			:ok-loading="buffOption.loading"
-			ok-text="立即附加"
-			@ok="submitBuffs"
+			:ok-text="buffTab === 'custom' ? '应用自定义 Buff' : '立即附加'"
+			@ok="onBuffOk"
 			@cancel="buffOption.open = false"
 		>
+			<a-tabs v-model:active-key="buffTab" class="buff-tabs">
+			<a-tab-pane key="pvf" title="PVF 道具 Buff">
 			<div class="buff-toolbar">
 				<a-input-search v-model="buffOption.keyword" placeholder="搜索 Buff 名称、效果或道具 ID" allow-clear style="width: 260px" />
 				<a-select v-model="buffOption.category" style="width: 130px">
@@ -1077,6 +1228,98 @@ onUnmounted(() => {
 			<div style="margin-top: 10px; font-size: 12px; color: #666;">
 				已选择 <b>{{ buffOption.selectedIds.length }}</b> 个 Buff（要求角色当前在线，生效后立即推送到客户端 Buff 栏）。
 			</div>
+			</a-tab-pane>
+			<a-tab-pane key="custom" title="自定义 Buff（服务端数值）">
+				<a-spin :loading="customBuff.loading" style="width: 100%">
+					<div class="custom-buff-note">
+						自定义数值由游戏服务端直接计算，不依赖 PVF 消耗品；要求角色当前在线。
+					</div>
+
+					<div class="custom-buff-card" :class="{ active: customBuff.expEnabled }">
+						<div class="custom-buff-head">
+							<a-switch v-model="customBuff.expEnabled" />
+							<span class="custom-buff-title">经验倍率</span>
+							<a-tag size="small" color="arcoblue">地下城通关经验</a-tag>
+						</div>
+						<div class="custom-buff-desc">{{ customBuff.expDesc }}</div>
+						<div v-if="customBuff.expEnabled" class="custom-buff-body">
+							<div class="custom-buff-row">
+								<span class="custom-buff-label">倍率</span>
+								<a-button
+									v-for="preset in customBuff.expPresets"
+									:key="preset"
+									size="mini"
+									:type="customBuff.expMultiplier === preset ? 'primary' : 'outline'"
+									@click="customBuff.expMultiplier = preset"
+								>×{{ preset }}</a-button>
+								<a-input-number
+									v-model="customBuff.expMultiplier"
+									:min="customBuff.expMin"
+									:max="customBuff.expMax"
+									:step="0.1"
+									:precision="1"
+									size="small"
+									style="width: 110px"
+								/>
+							</div>
+							<div class="custom-buff-row">
+								<span class="custom-buff-label">时长(秒)</span>
+								<a-input-number v-model="customBuff.expDuration" :min="1" :max="2592000" :precision="0" size="small" style="width: 120px" />
+								<a-button size="mini" @click="customBuff.expDuration = 1800">30分</a-button>
+								<a-button size="mini" @click="customBuff.expDuration = 3600">1小时</a-button>
+								<a-button size="mini" @click="customBuff.expDuration = 86400">24小时</a-button>
+							</div>
+						</div>
+					</div>
+
+					<div class="custom-buff-card" :class="{ active: customBuff.luckEnabled }">
+						<div class="custom-buff-head">
+							<a-switch v-model="customBuff.luckEnabled" />
+							<span class="custom-buff-title">掉落品质（幸运点）</span>
+							<a-tag size="small" color="orangered">稀有 / 传说掉落几率</a-tag>
+						</div>
+						<div class="custom-buff-desc">{{ customBuff.luckDesc }}</div>
+						<div v-if="customBuff.luckEnabled" class="custom-buff-body">
+							<div class="custom-buff-row">
+								<span class="custom-buff-label">档位</span>
+								<a-button
+									v-for="tier in luckPresetTiers"
+									:key="tier.min"
+									size="mini"
+									:type="customBuff.luckPoint === tier.min ? 'primary' : 'outline'"
+									@click="customBuff.luckPoint = tier.min"
+								>×{{ tier.multiplier }}</a-button>
+							</div>
+							<div class="custom-buff-row">
+								<span class="custom-buff-label">幸运点</span>
+								<a-input-number
+									v-model="customBuff.luckPoint"
+									:min="customBuff.luckMin"
+									:max="customBuff.luckMax"
+									:step="100"
+									:precision="0"
+									size="small"
+									style="width: 120px"
+								/>
+								<a-tag size="small">当前档位 {{ luckMultiplierText }}</a-tag>
+							</div>
+							<div class="custom-buff-row">
+								<span class="custom-buff-label">时长(秒)</span>
+								<a-input-number v-model="customBuff.luckDuration" :min="0" :max="2592000" :precision="0" size="small" style="width: 120px" />
+								<a-button size="mini" @click="customBuff.luckDuration = 0">仅一次</a-button>
+								<a-button size="mini" @click="customBuff.luckDuration = 1800">30分</a-button>
+								<a-button size="mini" @click="customBuff.luckDuration = 3600">1小时</a-button>
+								<a-button size="mini" @click="customBuff.luckDuration = 86400">24小时</a-button>
+							</div>
+						</div>
+					</div>
+
+					<a-alert v-if="customBuff.unsupported" type="warning" class="custom-buff-alert">
+						{{ customBuff.unsupported }}
+					</a-alert>
+				</a-spin>
+			</a-tab-pane>
+			</a-tabs>
 		</a-modal>
 
 		<a-modal
@@ -1164,12 +1407,21 @@ onUnmounted(() => {
 				</a-space>
 			</template>
 		</a-modal>
+
+		<SanctionModal
+			v-model:visible="sanctionTarget.visible"
+			:m-id="sanctionTarget.mId"
+			:accountname="sanctionTarget.accountname"
+			:charac-no="sanctionTarget.characNo"
+			:charac-name="sanctionTarget.characName"
+			@changed="search(false)"
+		/>
 	</div>
 </template>
 
 <style scoped lang="less">
 .roles-manager {
-	padding: 10px;
+	padding: 18px 20px;
 }
 
 .edit-form :deep(.arco-form-item) {
@@ -1208,6 +1460,70 @@ onUnmounted(() => {
 	align-items: center;
 	gap: 8px;
 	margin-bottom: 10px;
+}
+
+.custom-buff-note {
+	font-size: 12px;
+	color: #4e5969;
+	background: #f7f8fa;
+	border-radius: 6px;
+	padding: 8px 12px;
+	margin-bottom: 10px;
+}
+
+.custom-buff-card {
+	border: 1px solid #e5e7eb;
+	border-radius: 10px;
+	padding: 12px 14px;
+	margin-bottom: 10px;
+	transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.custom-buff-card.active {
+	border-color: #94bfff;
+	background: #f5f9ff;
+}
+
+.custom-buff-head {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.custom-buff-title {
+	font-weight: 600;
+	color: #1d2129;
+}
+
+.custom-buff-desc {
+	font-size: 12px;
+	color: #4e5969;
+	margin-top: 6px;
+	line-height: 1.6;
+}
+
+.custom-buff-body {
+	margin-top: 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.custom-buff-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.custom-buff-label {
+	width: 62px;
+	font-size: 12px;
+	color: #4e5969;
+}
+
+.custom-buff-alert {
+	margin-top: 4px;
 }
 
 .buff-duration-preset {

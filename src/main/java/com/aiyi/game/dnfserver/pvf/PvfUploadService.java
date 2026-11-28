@@ -72,6 +72,49 @@ public class PvfUploadService {
         }
     }
 
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(String stage, int percent, String message);
+    }
+
+    /**
+     * 校验并安装已重打包的 PVF 文件，若存在可管理频道则原子替换并异步重启频道。
+     */
+    public synchronized Map<String, Object> installRepackedPvf(Path stage) throws Exception {
+        return installRepackedPvf(stage, null);
+    }
+
+    public synchronized Map<String, Object> installRepackedPvf(Path stage, ProgressListener listener) throws Exception {
+        if (stage == null || !Files.isRegularFile(stage)) {
+            throw new IllegalArgumentException("PVF 临时文件不存在");
+        }
+        if (listener != null) listener.onProgress("validate", 70, "正在校验重打包后的 Script.pvf...");
+        PvfManager.Catalog candidate;
+        try {
+            candidate = pvfManager.parseCandidate(stage);
+        } catch (Exception e) {
+            LOG.warn("重打包后的 PVF 解析失败", e);
+            throw new IllegalArgumentException("PVF 重打包校验失败，原文件未改变：" + message(e), e);
+        }
+        Path gamePvf = pvfManager.getPvfPath();
+        if (channels.canReloadPvf()) {
+            if (listener != null) listener.onProgress("install", 85, "正在更新服务端 Script.pvf 并刷新缓存...");
+            Map<String, Object> res = channels.installPvfAndRestart(() -> {
+                install(stage, gamePvf);
+                pvfManager.activate(candidate);
+            });
+            if (listener != null) listener.onProgress("restart", 95, "已触发游戏频道后台异步重启与校验...");
+            return res;
+        }
+        if (listener != null) listener.onProgress("install", 85, "正在更新服务端 Script.pvf 并刷新缓存...");
+        install(stage, gamePvf);
+        pvfManager.activate(candidate);
+        Map<String, Object> res = new java.util.LinkedHashMap<>();
+        res.put("restarted", false);
+        res.put("message", "已保存 PVF（当前未托管频道进程，仅更新本地 PVF）");
+        return res;
+    }
+
     private void install(Path staged, Path gamePvf) throws IOException {
         Path gameTarget = actualTarget(gamePvf);
         List<Path> paths = new ArrayList<>();

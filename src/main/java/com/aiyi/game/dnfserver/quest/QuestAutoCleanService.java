@@ -2,7 +2,6 @@ package com.aiyi.game.dnfserver.quest;
 
 import com.aiyi.game.dnfserver.character.OnlineCharacterBridge;
 import com.aiyi.game.dnfserver.entity.CharacInfo;
-import com.aiyi.game.dnfserver.entity.TaskItemVO;
 import com.aiyi.game.dnfserver.pvf.PvfManager;
 import com.aiyi.game.dnfserver.security.OwnershipService;
 import com.xiaoyouma.dnf.parser.pvf.model.Pvf;
@@ -187,14 +186,8 @@ public class QuestAutoCleanService {
                     return;
                 }
 
-                List<TaskItemVO> requiredItems = new ArrayList<>();
-                for (Integer qid : batchIds) {
-                    QuestRequirementHelper.QuestDefinition def = questMap.get(qid);
-                    if (def != null && !def.getType().isCatFinish()) {
-                        requiredItems.addAll(def.getRequiredItems());
-                    }
-                }
-                QuestRequirementHelper.DeliverySummary summary = QuestRequirementHelper.summarizeRequirements(requiredItems);
+                QuestRequirementHelper.DeliverySummary summary = QuestRequirementHelper.summarizeRequirementsForAutoClean(
+                        batchIds, acceptedIds, questMap);
                 if (!summary.isEmpty()) {
                     job.setPhase("DELIVERING", batchIds.size());
                     QuestRequirementHelper.deliverDirectly(onlineCharacters, character, summary);

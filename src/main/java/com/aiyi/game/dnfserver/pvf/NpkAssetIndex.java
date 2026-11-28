@@ -57,6 +57,23 @@ final class NpkAssetIndex {
         return new NpkAssetIndex(null, Collections.emptyMap(), 0, "none", false);
     }
 
+    List<String> listPaths(String keyword, String prefix, int limit) {
+        String kw = keyword == null ? "" : keyword.trim().toLowerCase(Locale.ROOT);
+        String pfx = prefix == null ? "" : prefix.trim().toLowerCase(Locale.ROOT);
+        int max = limit <= 0 ? 100 : Math.min(limit, 500);
+        List<String> matched = new ArrayList<>();
+        for (String key : entries.keySet()) {
+            if (!pfx.isEmpty() && !key.startsWith(pfx)) continue;
+            if (!kw.isEmpty() && !key.contains(kw)) continue;
+            matched.add(key);
+        }
+        Collections.sort(matched);
+        if (matched.size() > max) {
+            return matched.subList(0, max);
+        }
+        return matched;
+    }
+
     static NpkAssetIndex build(Path source, String revision, boolean uploaded, boolean strict) throws IOException {
         if (!Files.isDirectory(source)) return empty();
         // The integrated deployment may expose the existing directory via a symlink.

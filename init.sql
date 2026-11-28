@@ -154,4 +154,22 @@ CREATE TABLE `dnf_mail_notification` (
   KEY `idx_mail_notification_pending` (`server_group`, `state`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
+-- ----------------------------
+-- Table structure for SERVER_CONFIG
+-- ----------------------------
+DROP TABLE IF EXISTS `SERVER_CONFIG`;
+CREATE TABLE `SERVER_CONFIG` (
+                                 `CONFIG_KEY` varchar(64) NOT NULL,
+                                 `CONFIG_VALUE` varchar(255) NOT NULL,
+                                 `UPDATE_TIME` datetime default NULL,
+                                 PRIMARY KEY (`CONFIG_KEY`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+-- ----------------------------
+-- Records of SERVER_CONFIG
+-- ----------------------------
+BEGIN;
+INSERT INTO `SERVER_CONFIG` (`CONFIG_KEY`, `CONFIG_VALUE`, `UPDATE_TIME`) VALUES ('MAX_LEVEL', '70', NOW());
+COMMIT;
+
 SET FOREIGN_KEY_CHECKS = 1;

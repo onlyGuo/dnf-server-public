@@ -6,8 +6,36 @@ import type {PageResult} from "../../../api/entitys/PageResult";
 import type {RechargeOption} from "../../../api/entitys/RechargeOption";
 import Request from "../../../api/Request";
 import {Message} from "@arco-design/web-vue";
+import {SanctionApi, type AccountSanctionSummary} from "../../../api/sanction";
+import SanctionModal from "../../../components/SanctionModal.vue";
 
 const loading = ref(false);
+const sanctionMap = ref<Record<number, AccountSanctionSummary>>({});
+const sanctionTarget = ref<{ visible: boolean; mId?: number; accountname?: string }>({
+  visible: false,
+});
+
+const openSanction = (record: any) => {
+  sanctionTarget.value = {
+    visible: true,
+    mId: Number(record.uid),
+    accountname: record.accountname,
+  };
+};
+
+const loadSanctionSummaries = async (list: any[]) => {
+  const mIds = Array.from(new Set((list || []).map((item) => Number(item.uid)).filter((id) => id > 0)));
+  if (!mIds.length) {
+    sanctionMap.value = {};
+    return;
+  }
+  try {
+    const res = await SanctionApi.accountSummary(mIds);
+    sanctionMap.value = res.data || {};
+  } catch {
+    sanctionMap.value = {};
+  }
+};
 
 const searchForm = ref<AccountSearchForm>({
   pageNum: 1,
@@ -51,6 +79,7 @@ const search = (resetPage = false) => {
     if (pageResult.value && typeof (pageResult.value as any).page === "number") {
       searchForm.value.pageNum = (pageResult.value as any).page;
     }
+    loadSanctionSummaries(pageResult.value?.list || []);
   }).catch((e: any) => {
     Message.error(e?.message || "查询失败");
   }).finally(() => {
@@ -186,13 +215,28 @@ onMounted(() => {
             {{ record.lastLoginDate ? record.lastLoginDate: '从未登录' }}
           </template>
         </a-table-column>
-        <a-table-column title="操作">
+        <a-table-column title="制裁状态" :width="140">
+          <template #cell="{ record }">
+            <a-tooltip
+              v-if="sanctionMap[record.uid]?.count"
+              :content="(sanctionMap[record.uid]?.labels || []).join('、') || '存在活跃制裁/限制'"
+            >
+              <a-tag color="red">制裁中 ({{ sanctionMap[record.uid]?.count }})</a-tag>
+            </a-tooltip>
+            <a-tag v-else color="green">正常</a-tag>
+          </template>
+        </a-table-column>
+        <a-table-column title="操作" :width="190">
           <template #cell="{ record }">
             <a-space>
               <a-button size="small" type="primary" @click="openRecharge(record.uid, record.accountname)">充值</a-button>
-              <!--            <a-button size="small" status="warning" @click="{}"-->
-              <!--            >封号/解封</a-button-->
-              <!--            >-->
+              <a-button
+                size="small"
+                :status="sanctionMap[record.uid]?.count ? 'danger' : 'warning'"
+                @click="openSanction(record)"
+              >
+                制裁/解封
+              </a-button>
             </a-space>
           </template>
         </a-table-column>
@@ -230,11 +274,18 @@ onMounted(() => {
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <SanctionModal
+      v-model:visible="sanctionTarget.visible"
+      :m-id="sanctionTarget.mId"
+      :accountname="sanctionTarget.accountname"
+      @changed="search(false)"
+    />
   </div>
 </template>
 
 <style scoped lang="less">
 .account-manager{
-  padding: 10px;
+  padding: 18px 20px;
 }
 </style>

@@ -15,16 +15,22 @@ import com.aiyi.game.dnfserver.entity.stackable.Stackable;
 import com.aiyi.game.dnfserver.entity.stackable.StackableType;
 import com.aiyi.game.dnfserver.pvf.NpkManager;
 import com.aiyi.game.dnfserver.pvf.ImagePackStorage;
+import com.aiyi.game.dnfserver.pvf.PvfEditorService;
 import com.aiyi.game.dnfserver.pvf.PvfManager;
 import com.aiyi.game.dnfserver.pvf.PvfUploadService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpServletResponse;
@@ -33,8 +39,10 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Pvf相关接口
@@ -59,6 +67,9 @@ public class PvfController {
 
     @Resource
     private PvfUploadService pvfUploads;
+
+    @Resource
+    private PvfEditorService pvfEditorService;
 
     @Resource
     private ChannelService channels;
@@ -210,6 +221,145 @@ public class PvfController {
             throw new ValidationException("您不能上传PVF");
         }
         return pvfUploads.upload(file);
+    }
+
+    @GetMapping("item/{kind}/{id}")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, Object> getItemDetail(@PathVariable String kind, @PathVariable int id) {
+        return pvfEditorService.getItemDetail(kind, id);
+    }
+
+    @GetMapping("item/next-id")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, Object> getNextItemId(@RequestParam(defaultValue = "equipment") String kind) {
+        Map<String, Object> res = new HashMap<>();
+        res.put("id", pvfEditorService.getNextAvailableId(kind));
+        return res;
+    }
+
+    @GetMapping("animations")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, Object> getAnimationPresets() {
+        return pvfEditorService.getAnimationPresets();
+    }
+
+    @GetMapping("skills")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, List<Map<String, Object>>> getSkillCatalog() {
+        return pvfEditorService.getSkillCatalog();
+    }
+
+    @PostMapping("item/save")
+    public Map<String, Object> saveItem(@RequestBody PvfEditorService.SaveItemRequest request) throws Exception {
+        AccountVO accountVO = accountVODao.get(ThreadUtil.getUserId());
+        if (accountVO == null || !accountVO.isSuperAdmin()) {
+            throw new ValidationException("仅最高管理员可编辑 PVF");
+        }
+        return pvfEditorService.saveItem(request);
+    }
+
+    @PostMapping(value = "item/save/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter saveItemStream(@RequestBody PvfEditorService.SaveItemRequest request) {
+        AccountVO accountVO = accountVODao.get(ThreadUtil.getUserId());
+        if (accountVO == null || !accountVO.isSuperAdmin()) {
+            throw new ValidationException("仅最高管理员可编辑 PVF");
+        }
+        return streamPvfOperation(listener -> pvfEditorService.saveItem(request, listener));
+    }
+
+    @DeleteMapping("item/{kind}/{id}")
+    public Map<String, Object> deleteItem(@PathVariable String kind, @PathVariable int id) throws Exception {
+        AccountVO accountVO = accountVODao.get(ThreadUtil.getUserId());
+        if (accountVO == null || !accountVO.isSuperAdmin()) {
+            throw new ValidationException("仅最高管理员可删除 PVF 条目");
+        }
+        return pvfEditorService.deleteItem(kind, id);
+    }
+
+    @DeleteMapping(value = "item/{kind}/{id}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter deleteItemStream(@PathVariable String kind, @PathVariable int id) {
+        AccountVO accountVO = accountVODao.get(ThreadUtil.getUserId());
+        if (accountVO == null || !accountVO.isSuperAdmin()) {
+            throw new ValidationException("仅最高管理员可删除 PVF 条目");
+        }
+        return streamPvfOperation(listener -> pvfEditorService.deleteItem(kind, id, listener));
+    }
+
+    @FunctionalInterface
+    private interface PvfStreamTask {
+        Map<String, Object> run(PvfUploadService.ProgressListener listener) throws Exception;
+    }
+
+    private SseEmitter streamPvfOperation(PvfStreamTask task) {
+        SseEmitter emitter = new SseEmitter(0L);
+        CompletableFuture.runAsync(() -> {
+            PvfUploadService.ProgressListener listener = (stage, percent, message) -> {
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("stage", stage);
+                    payload.put("percent", percent);
+                    payload.put("message", message);
+                    emitter.send(SseEmitter.event().name("progress").data(payload, MediaType.APPLICATION_JSON));
+                } catch (IOException ignored) {
+                }
+            };
+            try {
+                Map<String, Object> result = task.run(listener);
+                Map<String, Object> done = new LinkedHashMap<>();
+                done.put("percent", 100);
+                done.put("message", result.getOrDefault("message", "PVF 已保存并应用"));
+                done.put("result", result);
+                emitter.send(SseEmitter.event().name("done").data(done, MediaType.APPLICATION_JSON));
+                emitter.complete();
+            } catch (Exception e) {
+                try {
+                    Map<String, Object> err = new LinkedHashMap<>();
+                    err.put("message", e.getMessage() == null ? "操作失败" : e.getMessage());
+                    emitter.send(SseEmitter.event().name("error").data(err, MediaType.APPLICATION_JSON));
+                } catch (IOException ignored) {
+                }
+                emitter.complete();
+            }
+        });
+        return emitter;
+    }
+
+    @GetMapping("imagepacks/assets")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, Object> listImageAssets(
+            @RequestParam(required = false, defaultValue = "") String keyword,
+            @RequestParam(required = false, defaultValue = "item/") String prefix,
+            @RequestParam(required = false, defaultValue = "120") int limit) {
+        Map<String, Object> res = new HashMap<>();
+        res.put("paths", imagePackStorage.listImgPaths(keyword, prefix, limit));
+        return res;
+    }
+
+    @GetMapping("imagepacks/frames")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public Map<String, Object> getImageFrames(@RequestParam String path) {
+        Map<String, Object> res = new HashMap<>();
+        res.put("path", path);
+        res.put("count", npkManager.getFrameCount(path));
+        return res;
+    }
+
+    @GetMapping("download")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public void downloadPvf(HttpServletResponse response) throws IOException {
+        response.setContentType("application/octet-stream");
+        response.setHeader("Content-Disposition", "attachment; filename=\"Script.pvf\"");
+        pvfEditorService.streamPvf(response.getOutputStream());
+        response.flushBuffer();
+    }
+
+    @GetMapping("imagepacks/download")
+    @com.aiyi.game.dnfserver.conf.GmAllowed
+    public void downloadImagePacks(HttpServletResponse response) throws IOException {
+        response.setContentType("application/zip");
+        response.setHeader("Content-Disposition", "attachment; filename=\"ImagePacks2.zip\"");
+        imagePackStorage.streamZip(response.getOutputStream());
+        response.flushBuffer();
     }
 
     private PvfManager.Catalog ensurePvfCache() {

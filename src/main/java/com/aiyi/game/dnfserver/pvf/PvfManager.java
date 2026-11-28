@@ -97,6 +97,7 @@ public class PvfManager {
             this.pvf = pvf; this.sizeKb = sizeKb; this.equipment = equipment; this.stackable = stackable;
         }
         public int getSizeKb() { return sizeKb; }
+        public Pvf getPvf() { return pvf; }
         public List<Equipment> getEquipment() { return equipment; }
         public List<Stackable> getStackable() { return stackable; }
     }

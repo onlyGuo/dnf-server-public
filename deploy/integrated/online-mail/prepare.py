@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # Enable the fixed-version notifier without replacing existing channel configuration.
 from __future__ import print_function
+import hashlib
 import os
 import shutil
 import sys
@@ -8,6 +9,13 @@ import sys
 START = '/data/run/start_game.sh'
 ASSETS = os.path.dirname(os.path.abspath(__file__))
 INSTALL = '/data/channel-manager/online-mail'
+CANONICAL_LEVEL70_SHA256 = 'cf45f4e8514c3bf560dd322c146f8441249f6c28246ec8566dcf9ebc4e1b2eb7'
+LEVEL_PATCH_OFFSETS = (
+    (0x00318c3b, 0), (0x00318c79, 0), (0x00318cc4, 0), (0x0061af55, 0),
+    (0x0061b0f3, 0), (0x0061b8f6, 0), (0x0061dd28, -1), (0x0061ee9c, -1),
+    (0x006224a8, -1), (0x00622659, 0), (0x00622929, 0), (0x00622941, 0),
+    (0x00641d4b, -1), (0x00647ece, 0), (0x00647eda, 0),
+)
 MARKER = '# DNF_ONLINE_MAIL_NOTIFY'
 ANCHOR = 'LD_PRELOAD=/dp2/libhook.so ./df_game_r $channel_name start'
 
@@ -38,6 +46,57 @@ def install_assets(source=ASSETS, destination=INSTALL):
         temporary = dst + '.tmp'
         shutil.copy2(src, temporary)
         os.rename(temporary, dst)
+    register_runtime_game_hash(destination)
+
+
+def register_runtime_game_hash(destination=INSTALL):
+    hash_file = os.path.join(destination, 'supported-sha256.txt')
+    if not os.path.isfile(hash_file):
+        return
+    with open(hash_file, 'r') as stream:
+        existing = [line.strip() for line in stream if line.strip()]
+    known = set(existing)
+    added = False
+    for binary in ('/data/df_game_r', '/home/neople/game/df_game_r'):
+        if not os.path.isfile(binary):
+            continue
+        actual_hash, norm_hash = compute_hashes(binary)
+        if norm_hash == CANONICAL_LEVEL70_SHA256 and actual_hash not in known:
+            existing.append(actual_hash)
+            known.add(actual_hash)
+            added = True
+    if added:
+        tmp = hash_file + '.tmp'
+        with open(tmp, 'w') as stream:
+            stream.write('\n'.join(existing) + '\n')
+        os.rename(tmp, hash_file)
+
+
+def compute_hashes(binary_path):
+    actual = hashlib.sha256()
+    normalized = hashlib.sha256()
+    points = sorted(LEVEL_PATCH_OFFSETS, key=lambda item: item[0])
+    idx = 0
+    offset = 0
+    with open(binary_path, 'rb') as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            actual.update(chunk)
+            chunk_end = offset + len(chunk)
+            if idx < len(points) and points[idx][0] < chunk_end:
+                buf = bytearray(chunk)
+                while idx < len(points) and points[idx][0] < chunk_end:
+                    off, delta = points[idx]
+                    if off >= offset:
+                        buf[off - offset] = 70 + delta
+                    idx += 1
+                normalized.update(bytes(buf))
+            else:
+                normalized.update(chunk)
+            offset = chunk_end
+    return actual.hexdigest(), normalized.hexdigest()
 
 
 def prepare(path=START):

@@ -59,7 +59,8 @@ public final class QuestRequirementHelper {
         if (!type.isCatFinish()) {
             items = extractRequiredItems(script, type);
         }
-        return new QuestDefinition(questId, name, grade, type, items);
+        List<TaskItemVO> dependGiveItems = extractDependGiveItems(script);
+        return new QuestDefinition(questId, name, grade, type, items, dependGiveItems);
     }
 
     public static TaskVO toTaskVo(QuestDefinition def, int slot) {
@@ -113,6 +114,38 @@ public final class QuestRequirementHelper {
     }
 
     public static DeliverySummary summarizeRequirements(Collection<TaskItemVO> items) {
+        return summarizeRequirements(items, Collections.emptyList());
+    }
+
+    /**
+     * Aggregates required items for a round of auto-clean, subtracting `[depend give item]` entries
+     * that `accept_quest(0x21)` just inserted for newly accepted quests in the same round.
+     */
+    public static DeliverySummary summarizeRequirementsForAutoClean(Collection<Integer> batchIds,
+                                                                  Collection<Integer> acceptedIds,
+                                                                  Map<Integer, QuestDefinition> questMap) {
+        List<TaskItemVO> required = new ArrayList<>();
+        List<TaskItemVO> alreadyGiven = new ArrayList<>();
+        Set<Integer> acceptedSet = acceptedIds == null ? Collections.emptySet() : new HashSet<>(acceptedIds);
+        if (batchIds != null && questMap != null) {
+            for (Integer qid : batchIds) {
+                QuestDefinition def = questMap.get(qid);
+                if (def == null) {
+                    continue;
+                }
+                if (!def.getType().isCatFinish()) {
+                    required.addAll(def.getRequiredItems());
+                }
+                if (acceptedSet.contains(qid) && !def.getDependGiveItems().isEmpty()) {
+                    alreadyGiven.addAll(def.getDependGiveItems());
+                }
+            }
+        }
+        return summarizeRequirements(required, alreadyGiven);
+    }
+
+    private static DeliverySummary summarizeRequirements(Collection<TaskItemVO> items,
+                                                         Collection<TaskItemVO> subtractItems) {
         Map<Integer, Long> itemCounts = new LinkedHashMap<>();
         long totalGold = 0L;
         if (items != null) {
@@ -124,6 +157,22 @@ public final class QuestRequirementHelper {
                     totalGold += item.getCount();
                 } else {
                     itemCounts.merge(item.getId(), (long) item.getCount(), Long::sum);
+                }
+            }
+        }
+        if (subtractItems != null) {
+            for (TaskItemVO given : subtractItems) {
+                if (given == null || given.getCount() <= 0 || given.getId() <= 0) {
+                    continue;
+                }
+                Long existing = itemCounts.get(given.getId());
+                if (existing != null) {
+                    long remaining = existing - given.getCount();
+                    if (remaining > 0) {
+                        itemCounts.put(given.getId(), remaining);
+                    } else {
+                        itemCounts.remove(given.getId());
+                    }
                 }
             }
         }
@@ -152,13 +201,25 @@ public final class QuestRequirementHelper {
     }
 
     private static List<TaskItemVO> extractRequiredItems(JSONObject script, TaskType type) {
-        List<TaskItemVO> result = new ArrayList<>();
         JSONArray jsonArray = script.getJSONArray("[int data]");
         if (jsonArray == null) {
-            return result;
+            return Collections.emptyList();
         }
         // [seek n meet npc] stores (itemId, count) pairs followed by a trailing NPC index.
         int limit = type == TaskType.seekAndMeetNpc ? jsonArray.size() - 1 : jsonArray.size();
+        return extractItemPairs(jsonArray, limit);
+    }
+
+    private static List<TaskItemVO> extractDependGiveItems(JSONObject script) {
+        JSONArray jsonArray = script.getJSONArray("[depend give item]");
+        if (jsonArray == null) {
+            return Collections.emptyList();
+        }
+        return extractItemPairs(jsonArray, jsonArray.size());
+    }
+
+    private static List<TaskItemVO> extractItemPairs(JSONArray jsonArray, int limit) {
+        List<TaskItemVO> result = new ArrayList<>();
         for (int j = 0; j + 1 < limit; j += 2) {
             int itemId = jsonArray.getInt(j);
             int count = jsonArray.getInt(j + 1);
@@ -179,13 +240,20 @@ public final class QuestRequirementHelper {
         private final String grade;
         private final TaskType type;
         private final List<TaskItemVO> requiredItems;
+        private final List<TaskItemVO> dependGiveItems;
 
         public QuestDefinition(int id, String name, String grade, TaskType type, List<TaskItemVO> requiredItems) {
+            this(id, name, grade, type, requiredItems, Collections.emptyList());
+        }
+
+        public QuestDefinition(int id, String name, String grade, TaskType type,
+                               List<TaskItemVO> requiredItems, List<TaskItemVO> dependGiveItems) {
             this.id = id;
             this.name = name;
             this.grade = grade;
             this.type = type;
             this.requiredItems = requiredItems;
+            this.dependGiveItems = dependGiveItems == null ? Collections.emptyList() : dependGiveItems;
         }
 
         public int getId() { return id; }
@@ -198,6 +266,7 @@ public final class QuestRequirementHelper {
         }
         public TaskType getType() { return type; }
         public List<TaskItemVO> getRequiredItems() { return requiredItems; }
+        public List<TaskItemVO> getDependGiveItems() { return dependGiveItems; }
     }
 
     public static class DeliverySummary {

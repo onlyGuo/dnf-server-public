@@ -7,6 +7,7 @@ import com.aiyi.game.dnfserver.pvf.PvfManager;
 import com.aiyi.game.dnfserver.security.OwnershipService;
 import com.xiaoyouma.dnf.parser.pvf.model.Pvf;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -53,9 +54,14 @@ public class QuestAutoCleanServiceTest {
             String file = "q_" + i + ".qst";
             lst.put(String.valueOf(i), file);
             String grade = i <= 15 ? "[epic]" : "[common unique]";
-            String script = i == 1
-                    ? "{\"[grade]\":[\"" + grade + "\"],\"[name]\":[\"主線" + i + "\"],\"[type]\":[\"[seeking]\"],\"[int data]\":[3037,5]}"
-                    : "{\"[grade]\":[\"" + grade + "\"],\"[name]\":[\"任務" + i + "\"],\"[type]\":[\"[meet npc]\"]}";
+            String script;
+            if (i == 1) {
+                script = "{\"[grade]\":[\"" + grade + "\"],\"[name]\":[\"主線" + i + "\"],\"[type]\":[\"[seeking]\"],\"[int data]\":[3037,5]}";
+            } else if (i == 2) {
+                script = "{\"[grade]\":[\"" + grade + "\"],\"[name]\":[\"任務" + i + "\"],\"[type]\":[\"[seeking]\"],\"[depend give item]\":[4029,1,4030,1],\"[int data]\":[4029,1,4030,1]}";
+            } else {
+                script = "{\"[grade]\":[\"" + grade + "\"],\"[name]\":[\"任務" + i + "\"],\"[type]\":[\"[meet npc]\"]}";
+            }
             when(pvf.getScript("n_quest/" + file)).thenReturn(new JSONObject(script));
         }
         lst.put("900", "q_daily.qst");
@@ -119,7 +125,13 @@ public class QuestAutoCleanServiceTest {
             assertEquals("COMPLETED", status.get("status"));
             assertEquals(2, roundsCompleted.get());
             assertEquals(23, ((Number) status.get("totalCleared")).intValue());
-            verify(characBridge, times(1)).deliverItems(eq(character), anyList());
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<OnlineCharacterBridge.ItemDeliveryEntry>> deliveredCaptor =
+                    (ArgumentCaptor<List<OnlineCharacterBridge.ItemDeliveryEntry>>) (ArgumentCaptor<?>) ArgumentCaptor.forClass(List.class);
+            verify(characBridge, times(1)).deliverItems(eq(character), deliveredCaptor.capture());
+            assertEquals(1, deliveredCaptor.getValue().size());
+            assertEquals(3037, deliveredCaptor.getValue().get(0).getItemId());
+            assertEquals(5, deliveredCaptor.getValue().get(0).getCount());
             @SuppressWarnings("unchecked")
             List<String> logs = (List<String>) status.get("logs");
             assertTrue(logs.stream().anyMatch(l -> l.contains("第 1 轮：接取 19 个任务")));

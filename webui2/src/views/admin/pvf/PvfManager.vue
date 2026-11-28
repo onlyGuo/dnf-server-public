@@ -4,6 +4,8 @@ import Request from '../../../api/Request';
 import { Message, Modal } from '@arco-design/web-vue';
 import ItemImg from '../../../components/ItemImg.vue';
 import ItemTooltip from '../../../components/ItemTooltip.vue';
+import PvfItemEditorModal from './PvfItemEditorModal.vue';
+import { runPvfSse } from './pvfSse';
 import { refreshImagePackIcons } from '../../../components/imagePackRevision';
 import { getJobText, rarityColor, rarityGradient, type PvfItem } from '../../../components/itemDetails';
 
@@ -167,6 +169,105 @@ const loadList = async () => {
     Message.error(e?.message || '加载失败');
   } finally {
     loading.value = false;
+  }
+};
+
+// ========== PVF 在线编辑 & 下载 ==========
+const editorVisible = ref(false);
+const editorMode = ref<'create' | 'edit' | 'copy'>('create');
+const editorKind = ref<'equipment' | 'stackable'>('equipment');
+const editorItemId = ref<number | undefined>(undefined);
+const downloadingPvf = ref(false);
+const downloadingImagePacks = ref(false);
+
+const resolveItemKind = (it: PvfItem): 'equipment' | 'stackable' => {
+  const t = (it.type || '').toLowerCase();
+  if (t.includes('equipment') || t.includes('装备')) return 'equipment';
+  return 'stackable';
+};
+
+const openCreateItem = () => {
+  editorMode.value = 'create';
+  editorKind.value = selectedCategoryKey.value.startsWith('stackable:') ? 'stackable' : 'equipment';
+  editorItemId.value = undefined;
+  editorVisible.value = true;
+};
+
+const openEditItem = (it: PvfItem) => {
+  editorMode.value = 'edit';
+  editorKind.value = resolveItemKind(it);
+  editorItemId.value = Number(it.id);
+  editorVisible.value = true;
+};
+
+const openCopyItem = (it: PvfItem) => {
+  editorMode.value = 'copy';
+  editorKind.value = resolveItemKind(it);
+  editorItemId.value = Number(it.id);
+  editorVisible.value = true;
+};
+
+const handleDeleteItem = (it: PvfItem) => {
+  const kind = resolveItemKind(it);
+  Modal.confirm({
+    title: `删除 PVF 物品 #${it.id}`,
+    content: `确定从 PVF 中移除「${it.name || it.id}」，并在后台异步重启运行中的游戏频道？此操作会立即修改服务端 Script.pvf。`,
+    onOk: async () => {
+      const msgId = `pvf-del-sse-${it.id}`;
+      Message.loading({ id: msgId, content: '正在连接服务端删除 PVF 条目...', duration: 0 });
+      try {
+        const res = await runPvfSse<any>(
+          `/api/v1/pvf/item/${kind}/${it.id}/stream`,
+          { method: 'DELETE' },
+          (p) => {
+            Message.loading({ id: msgId, content: `[${p.percent}%] ${p.message}`, duration: 0 });
+          }
+        );
+        Message.success({
+          id: msgId,
+          content: res?.message || '已删除并应用到服务端 PVF，频道正在后台异步重启',
+          duration: 4000,
+        });
+        await loadPvfInfo();
+        await loadList();
+      } catch (e: any) {
+        Message.error({ id: msgId, content: e?.message || '删除失败', duration: 4000 });
+      }
+    },
+  });
+};
+
+const onEditorSaved = async () => {
+  await loadPvfInfo();
+  await loadList();
+};
+
+const downloadAsset = async (url: string, filename: string, isPvf: boolean) => {
+  const flag = isPvf ? downloadingPvf : downloadingImagePacks;
+  if (flag.value) return;
+  flag.value = true;
+  try {
+    const token = localStorage.getItem('token');
+    const base = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+    const res = await fetch(`${base}${url}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      throw new Error(`下载失败 (${res.status})`);
+    }
+    const blob = await res.blob();
+    const link = document.createElement('a');
+    const objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+  } catch (e: any) {
+    Message.error(e?.message || '下载失败');
+  } finally {
+    flag.value = false;
   }
 };
 
@@ -355,12 +456,16 @@ onMounted(async () => {
 
   // 监听高度变化（窗口 resize、tab 切换、字体加载、alert 折行等）
   ro = new ResizeObserver(() => scheduleMeasure());
-  if (rootEl.value) ro.observe(rootEl.value);
-  if (bodyEl.value) ro.observe(bodyEl.value);
-  if (headerEl.value) ro.observe(headerEl.value);
-  if (alertEl.value) ro.observe(alertEl.value);
-  if (toolbarEl.value) ro.observe(toolbarEl.value);
-  if (paginationEl.value) ro.observe(paginationEl.value);
+  const observeEl = (target: any) => {
+    const el = target?.$el ?? target;
+    if (el instanceof Element) ro?.observe(el);
+  };
+  observeEl(rootEl.value);
+  observeEl(bodyEl.value);
+  observeEl(headerEl.value);
+  observeEl(alertEl.value);
+  observeEl(toolbarEl.value);
+  observeEl(paginationEl.value);
 
   window.addEventListener('resize', scheduleMeasure);
 });
@@ -408,6 +513,27 @@ onMounted(async () => {
         <div v-if="imagePackStatus?.warning" class="pvf-sub">{{ imagePackStatus.warning }}</div>
       </div>
       <div class="pvf-actions">
+        <a-button
+          v-if="pvfInfo.available"
+          :loading="downloadingPvf"
+          @click="downloadAsset('/api/v1/pvf/download', 'Script.pvf', true)"
+        >
+          下载 PVF
+        </a-button>
+        <a-button
+          v-if="imagePackStatus?.available"
+          :loading="downloadingImagePacks"
+          @click="downloadAsset('/api/v1/pvf/imagepacks/download', 'ImagePacks2.zip', false)"
+        >
+          下载 ImagePacks2
+        </a-button>
+        <a-button
+          v-if="pvfInfo.canUpload && pvfInfo.available"
+          type="outline"
+          @click="openCreateItem"
+        >
+          新增物品
+        </a-button>
         <a-tooltip content="支持包含 ImagePacks2 文件夹或直接包含其内容的 ZIP；校验成功后新的 NPK 会替换旧图标资源，其他文件保留。">
           <a-button :loading="uploadingImagePacks" :disabled="!imagePackStatus?.canUpload || uploading" @click="selectImagePacks">
             上传 ImagePacks2 ZIP
@@ -523,6 +649,11 @@ onMounted(async () => {
                 <div class="id">#{{ it.id }}</div>
                 <div class="kind">{{ (it.type || '').toUpperCase() }}</div>
               </div>
+              <div v-if="pvfInfo.canUpload" class="item-row-actions" @click.stop>
+                <a-button size="mini" @click="openEditItem(it)">编辑</a-button>
+                <a-button size="mini" type="outline" @click="openCopyItem(it)">复制</a-button>
+                <a-button size="mini" status="danger" @click="handleDeleteItem(it)">删除</a-button>
+              </div>
             </div>
           </div>
         </a-scrollbar>
@@ -540,6 +671,13 @@ onMounted(async () => {
 
       <ItemTooltip v-if="hoverItem" :item="hoverItem" :x="hoverPos.x" :y="hoverPos.y" />
     </div>
+    <PvfItemEditorModal
+      v-model:visible="editorVisible"
+      :mode="editorMode"
+      :kind="editorKind"
+      :item-id="editorItemId"
+      @saved="onEditorSaved"
+    />
   </div>
 </template>
 
@@ -671,13 +809,16 @@ onMounted(async () => {
 
   :deep(.arco-scrollbar) {
     height: 100%;
+    width: 100%;
   }
   :deep(.arco-scrollbar-container) {
     height: 100%;
+    width: 100%;
     overflow: auto;
   }
   :deep(.arco-scrollbar-content) {
     min-height: 100%;
+    width: 100%;
   }
 }
 
@@ -788,6 +929,13 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.item-row-actions {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  align-items: center;
 }
 
 .pagination {
