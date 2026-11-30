@@ -885,7 +885,7 @@ const syncFormToTags = () => {
       values: [{ type: 7, value: basic.subCategory }, { type: 2, value: Math.trunc(basic.subCategorySlot || 0) }],
     });
     pushInt('sub type', basic.subType, false);
-    pushStr('item group name', basic.itemGroupName.trim());
+    pushStr('item group name', (basic.itemGroupName || '').trim());
     if (!isTitle.value && !isAvatar.value) {
       pushInt('durability', basic.durability, false);
       pushInt('repair price', basic.repairPrice, false);
@@ -897,7 +897,7 @@ const syncFormToTags = () => {
       values: [{ type: 7, value: basic.subCategory }, { type: 2, value: Math.trunc(basic.subCategorySlot || 0) }],
     });
     pushInt('stack limit', basic.stackLimit, true);
-    pushStr('item group name', basic.itemGroupName.trim());
+    pushStr('item group name', (basic.itemGroupName || '').trim());
   }
 
   pushInt('weight', basic.weight, false);
@@ -1467,6 +1467,7 @@ const handleSave = () => {
                   <a-select
                     v-model="basic.itemGroupName"
                     :options="itemGroupOptions"
+                    allow-clear
                     allow-search
                     allow-create
                     placeholder="选择或输入组名"

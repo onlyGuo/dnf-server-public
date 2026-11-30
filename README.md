@@ -10,6 +10,10 @@ DNF 服务器管理平台（简称**平台**）是一个开放的 Web 后台，�
 
 ## 更新进度
 
+### 2026-11-29 · 20261129-004824
+- 修复 `PvfItemEditorModal.vue` 中 `物品组名 [item group name]` 下拉框选择后无法清除的问题（补充 `allow-clear` 及序列化空值安全处理）。
+- 发布镜像 `guoshengkai/dnf:20261129-004824` 与 `guoshengkai/dnf-server:20261129-004824`（及 `latest`）。
+
 ### 2026-11-29 · 20261129-001210
 - **PVF 保存/删除改为 SSE 实时流式推送 + 后台异步重启频道**：
   - `PvfController` 新增 `POST /api/v1/pvf/item/save/stream` 与 `DELETE /api/v1/pvf/item/{kind}/{id}/stream`，前端通过 `pvfSse.ts` 接收实时百分比阶段进度（编码、重打包、校验、安装、异步重启），不再依赖放大 HTTP 超时时间；`ChannelService.installPvfAndRestart` 改为后台异步重启与状态校验。
